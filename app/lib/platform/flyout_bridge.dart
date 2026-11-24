@@ -28,7 +28,7 @@ class FlyoutBridge {
 
   FlyoutBridge(this.state);
 
-  bool get isAvailable => Platform.isWindows;
+  bool get isAvailable => !kIsWeb && Platform.isWindows;
 
   void init() {
     if (!isAvailable) return;

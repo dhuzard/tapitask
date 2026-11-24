@@ -99,13 +99,17 @@ class AppState extends ChangeNotifier {
       final due = await db.dueItems();
       await AlertService.notifyDueToday(due);
     }
-    try {
-      final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
-      _applyWidgetUri(uri);
-    } catch (_) {}
-    // Relance depuis le widget alors que l'app est DÉJÀ ouverte :
-    // launchMode=singleTask route vers onNewIntent → home_widget émet ici.
-    _widgetClickSub = HomeWidget.widgetClicked.listen(_applyWidgetUri);
+    // Home-screen widgets only exist on Android/iOS; the plugin has no web
+    // implementation (its event channel throws MissingPluginException).
+    if (!kIsWeb) {
+      try {
+        final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
+        _applyWidgetUri(uri);
+      } catch (_) {}
+      // Relance depuis le widget alors que l'app est DÉJÀ ouverte :
+      // launchMode=singleTask route vers onNewIntent → home_widget émet ici.
+      _widgetClickSub = HomeWidget.widgetClicked.listen(_applyWidgetUri);
+    }
     ready = true;
     notifyListeners();
   }
@@ -152,6 +156,7 @@ class AppState extends ChangeNotifier {
   /// Items checked from the home-screen widget: apply them to the local DB
   /// so the next sync pushes them to the server.
   Future<void> _applyWidgetToggles() async {
+    if (kIsWeb) return;
     try {
       final ids = await WidgetService.pendingToggles();
       if (ids.isEmpty) return;
@@ -579,6 +584,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _refreshWidget() async {
+    if (kIsWeb) return;
     try {
       final pinned = await db.pinnedLists();
       await WidgetService.update(this, db, pinned);

@@ -1,5 +1,7 @@
 import "dart:io" show Platform;
 
+import "package:flutter/foundation.dart" show kIsWeb;
+
 import "package:material_ui/material_ui.dart";
 import "package:flutter/services.dart";
 
@@ -319,7 +321,7 @@ class _ListScreenState extends State<ListScreen> {
                 children: [
                   TextField(
                     controller: _quickAdd,
-                    autofocus: Platform.isWindows,
+                    autofocus: kIsWeb || Platform.isWindows,
                     maxLines: 3,
                     minLines: 1,
                     textInputAction: TextInputAction.newline,

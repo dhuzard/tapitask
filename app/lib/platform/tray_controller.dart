@@ -1,5 +1,7 @@
 import "dart:io";
 
+import "package:flutter/foundation.dart" show kIsWeb;
+
 import "package:material_ui/material_ui.dart";
 import "package:tray_manager/tray_manager.dart";
 import "package:window_manager/window_manager.dart";
@@ -26,7 +28,7 @@ class TrayController {
   TrayController(this.state);
 
   Future<void> init() async {
-    if (!Platform.isWindows && !Platform.isLinux) return;
+    if (kIsWeb || (!Platform.isWindows && !Platform.isLinux)) return;
     flyout = FlyoutBridge(state);
     flyout.onOpenApp = showMainWindow;
 

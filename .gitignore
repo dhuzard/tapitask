@@ -7,3 +7,7 @@ server/.venv/
 build/
 *.sqlite
 app/lib/data/database.g.dart
+
+# Web build outputs (scripts/build_web.sh)
+app/web/sqlite3.wasm
+app/web/drift_worker.js
