@@ -96,7 +96,7 @@ def test_uuid_arg_is_canonicalized():
         pass
 
 
-def test_api_call_uses_10s_timeout(monkeypatch):
+def test_api_call_uses_configured_timeout(monkeypatch):
     """C2.11 : urlopen sans timeout = un agent bloqué indéfiniment sur un
     API muet. Le timeout est passé en kwarg."""
     seen = {}
@@ -110,7 +110,7 @@ def test_api_call_uses_10s_timeout(monkeypatch):
         mcp_server._api("GET", "/lists")
     except urllib.error.URLError:
         pass
-    assert seen.get("timeout") == 10, seen
+    assert seen.get("timeout") == mcp_server.TIMEOUT, seen
 
 
 def test_unknown_tool_and_bad_params_keep_request_id():
