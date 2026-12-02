@@ -1365,19 +1365,23 @@ async def test_mcp_http_tool_failures_are_iserror_results(client):
     list_id = (
         await client.post("/lists", json={"title": "Groceries"}, headers=h)
     ).json()["id"]
-    ro_key = (
+    ro_key_data = (
         await client.post(
             "/api-keys", json={"name": "ro", "read_only": True}, headers=h
         )
-    ).json()["key"]
+    ).json()
+    ro_key = ro_key_data["key"]
     ro = {"Authorization": f"Bearer {ro_key}"}
     q = asyncio.Queue()
     mcp_http._sessions["iserr"] = mcp_http._Session(user_id=uid, queue=q)
+    mcp_http._sessions["iserr-ro"] = mcp_http._Session(
+        user_id=uid, queue=q, api_key_id=ro_key_data["id"]
+    )
     url = "/mcp/messages?sessionId=iserr"
 
     async def call(headers, req_id, name, arguments):
         await client.post(
-            url,
+            "/mcp/messages?sessionId=iserr-ro" if headers == ro else url,
             headers=headers,
             json={
                 "jsonrpc": "2.0",
@@ -1416,6 +1420,7 @@ async def test_mcp_http_tool_failures_are_iserror_results(client):
         assert reply["error"]["code"] == -32602
     finally:
         mcp_http._sessions.pop("iserr", None)
+        mcp_http._sessions.pop("iserr-ro", None)
 
 
 @pytest.mark.asyncio
@@ -2455,11 +2460,10 @@ async def test_scoped_key_cannot_mint_unscoped_key(client):
     k1h = {"Authorization": f"Bearer {k1}"}
     r = await client.post("/api-keys", json={"name": "wide"}, headers=k1h)
     assert r.status_code == 403, r.text
-    # same scope is still allowed
-    r = await client.post(
-        "/api-keys", json={"name": "same", "list_scope": l1}, headers=k1h
-    )
-    assert r.status_code == 201, r.text
+    # Even same-scope creation requires an interactive account session.
+    r = await client.post("/api-keys", json={"name": "same", "list_scope": l1},
+                          headers=k1h)
+    assert r.status_code == 403, r.text
 
 
 @pytest.mark.asyncio

@@ -348,10 +348,7 @@ class _HomeScreenState extends State<HomeScreen> {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: Text("Tapitask",
-              maxLines: 1, overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                  color: scheme.onSurface, fontWeight: FontWeight.w600)),
+          title: const TapitaskBrand(),
           actions: [
             IconButton(
               icon: const Icon(Icons.checklist),

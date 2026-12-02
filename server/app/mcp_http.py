@@ -117,6 +117,7 @@ def _resolve_session(session_id: str | None, principal: Principal) -> _Session |
     key_id = str(principal.api_key_id) if principal.api_key_id is not None else None
     # API-key and JWT sessions must never share reply queues, even for the
     # same user. A second key (including one with the same scope) is distinct.
+
     def matches(session: _Session) -> bool:
         return session.user_id == user_id and session.api_key_id == key_id
 
@@ -134,7 +135,11 @@ def _resolve_session(session_id: str | None, principal: Principal) -> _Session |
 async def sse(request: Request, principal: Principal = Depends(get_principal)):
     session_id = uuid.uuid4().hex
     q: asyncio.Queue = asyncio.Queue(maxsize=100)
-    _sessions[session_id] = _Session(user_id=str(principal.user_id), queue=q)
+    _sessions[session_id] = _Session(
+        user_id=str(principal.user_id),
+        queue=q,
+        api_key_id=str(principal.api_key_id) if principal.api_key_id is not None else None,
+    )
     endpoint = (
         f"{request.scope.get('root_path', '')}/mcp/messages?sessionId={session_id}"
     )

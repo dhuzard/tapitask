@@ -25,6 +25,7 @@ class Principal:
         via: str = "jwt",
         is_admin: bool = False,
         list_scope: UUID | None = None,
+        api_key_id: UUID | None = None,
     ):
         self.user_id = user_id
         self.read_only = read_only
@@ -134,8 +135,8 @@ async def get_principal(
             api_key.user_id,
             read_only=api_key.read_only,
             via="api_key",
-            is_admin=owner.is_admin,
             list_scope=api_key.list_scope,
+            api_key_id=api_key.id,
         )
     else:
         try:
@@ -175,6 +176,16 @@ async def require_admin(principal: Principal = Depends(require_jwt)) -> Principa
 async def require_write(principal: Principal = Depends(get_principal)) -> Principal:
     if principal.read_only:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Read-only credentials")
+    return principal
+
+
+async def require_unscoped_write(
+    principal: Principal = Depends(require_write),
+) -> Principal:
+    if principal.list_scope is not None:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Scoped API key cannot manage lists"
+        )
     return principal
 
 

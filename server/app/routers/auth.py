@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import get_session
-from ..deps import Principal, RateLimiter, client_key, get_principal
+from ..deps import Principal, RateLimiter, client_key, require_jwt
 from ..events import hub
 from ..models import RefreshToken, User, utcnow
 from ..schemas import (
@@ -258,7 +258,7 @@ async def refresh(data: RefreshIn, session: AsyncSession = Depends(get_session))
 
 @router.get("/me", response_model=UserOut)
 async def me(
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     result = await session.execute(select(User).where(User.id == principal.user_id))
@@ -384,7 +384,7 @@ async def resend_verification(
 async def change_email(
     request: Request,
     data: ChangeEmailIn,
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     await _change_email_limiter.check(f"change-email:{client_key(request)}")

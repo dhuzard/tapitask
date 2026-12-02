@@ -180,7 +180,9 @@ def _handle(name: str, args: dict) -> str:
         patch = {k: args[k] for k in UPDATE_FIELDS if args.get(k) is not None}
         if not patch:
             raise ValueError("update_item needs at least one of: " + ", ".join(UPDATE_FIELDS))
-        return _api("PATCH", f"/lists/{args['list_id']}/items/{args['item_id']}", patch)
+        list_id = _uuid_arg(args, "list_id")
+        item_id = _uuid_arg(args, "item_id")
+        return _api("PATCH", f"/lists/{list_id}/items/{item_id}", patch)
     raise ValueError(f"Unknown tool: {name}")
 
 
