@@ -244,25 +244,47 @@ attache au release :
 
 ### Configuration du signing Android
 
-Le keystore (`app/android/app/tapitask-release.jks`) et sa `key.properties`
-restent **hors du dépôt** (gitignored). `build.gradle.kts` les lit s'ils existent,
-sinon il signe en debug. Le CI les restaure depuis deux secrets
-GitHub Actions (jamais dans le code) :
+**Réutiliser impérativement le keystore de la version déjà distribuée.**
+Ne pas générer une nouvelle clé : Android n'accepte les mises à jour que si
+l'identité de signature est compatible avec celle de l'application installée.
 
-| Secret | Contenu |
+Le dépôt ne doit jamais contenir le keystore ni le fichier de mots de passe
+`key.properties`. Le CI restaure la clé dans `app/android/app/` et vérifie
+le certificat SHA-256 de l'APK produit avant tout upload.
+
+| Configuration GitHub Actions | Contenu |
 |---|---|
-| `TAPITASK_KEYSTORE_B64` | le `.jks` encodé en base64 (1 ligne) |
-| `TAPITASK_KEY_PROPERTIES` | le contenu de `key.properties` (tel quel) |
+| Secret `TAPITASK_KEYSTORE_B64` | Keystore existant encodé en base64 |
+| Secret `TAPITASK_KEY_PROPERTIES` | Fichier de propriétés existant (alias et mots de passe) |
+| Variable `TAPITASK_SIGNING_CERT_SHA256` | Empreinte publique du certificat d'un APK release déjà distribué |
 
-Pour (re)configurer les secrets depuis un repo local propre :
+Depuis la machine de build locale (Bash/WSL, GitHub CLI authentifié et
+Android SDK `apksigner` disponible), utiliser les chemins réels :
 
 ```bash
-gh secret set TAPITASK_KEYSTORE_B64 <(base64 -w0 app/android/app/tapitask-release.jks)
-gh secret set TAPITASK_KEY_PROPERTIES app/android/app/key.properties
+bash scripts/configure_android_signing.sh /chemin/cle-existante.jks \
+  /chemin/key.properties /chemin/ancienne-version-release.apk
 ```
 
-Puis publie un release (tag `vX.Y.Z`) : les artefacts apparaissent sur
-`/releases` en quelques minutes.
+Le script transfère les secrets via stdin et fixe l'empreinte attendue depuis
+l'ancien APK signé, sans générer ni modifier la clé. Le chemin local
+`storeFile` est remplacé uniquement sur CI. Les anciennes configurations
+locales sous `app/android/key.properties` restent prises en charge.
+
+Ensuite, après intégration du workflow dans main, lancer **Android test APK**
+avec `signing=signed` (sans publier de release) :
+
+```bash
+gh workflow run android-test-apk.yml --repo dhuzard/tapitask --ref main -f signing=signed
+```
+
+Le build est refusé si les secrets manquent, si le certificat ne correspond
+pas, ou si une clé debug est utilisée en mode signé. Les PR produisent
+uniquement des APK debug, et les pushes sur main sans aucun paramètre de
+signature peuvent produire un APK debug explicitement identifié. Ne pas
+désinstaller une application existante en cas de signature incompatible.
+Après validation, la publication d'un GitHub Release génère les artefacts
+signés dans `/releases`.
 
 > **Note — warning KGP sur `home_widget`** : le build Android affiche
 > « *Your app uses the following plugins that apply Kotlin Gradle Plugin
