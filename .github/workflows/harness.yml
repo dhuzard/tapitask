@@ -22,8 +22,14 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check commit messages
+        # Match upstream: exclude the synthetic GitHub PR merge commit,
+        # without exempting any actual commit from the message gate.
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          git log --format=%H%x00%B%x00 "${{ github.event.pull_request.base.sha }}..HEAD" \
+          set -o pipefail
+          git log --format=%H%x00%B%x00 "$PR_BASE..$PR_HEAD" \
             | python3 scripts/check_commits.py -
 
   # Les gates du harness sont testés en continu (review gate, check commits,

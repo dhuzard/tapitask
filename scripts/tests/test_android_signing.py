@@ -75,6 +75,22 @@ def test_verify_requires_pinned_non_debug_certificate(signing):
     assert call("verify", apk).returncode == 0
     assert call("verify", apk, TAPITASK_SIGNING_CERT_SHA256="cd" * 32).returncode != 0
     assert call("verify", apk, TAPITASK_SIGNING_CERT_SHA256="").returncode != 0
-    assert call("verify", apk, FAKE_SIGNER_EXIT="1").returncode != 0
+    # A failing verifier can still print a matching digest. Never trust it.
+    result = call("verify", apk, FAKE_SIGNER_EXIT="1")
+    assert result.returncode != 0
+    assert "Verified APK" not in result.stdout
+    result = call("fingerprint", apk, FAKE_SIGNER_EXIT="1")
+    assert result.returncode != 0
+    assert CERT not in result.stdout
     debug = f"Signer #1 certificate DN: CN=Android Debug, O=Android\nSigner #1 certificate SHA-256 digest: {CERT}"
     assert call("verify", apk, FAKE_SIGNER_REPORT=debug).returncode != 0
+
+
+def test_verify_rejects_malformed_or_multiple_signers(signing):
+    call, apk, _ = signing
+    for report in ("", "Signer #1 certificate SHA-256 digest: bad",
+                   f"Signer #1 certificate SHA-256 digest: {CERT}\n"
+                   f"Signer #2 certificate SHA-256 digest: {CERT}"):
+        result = call("verify", apk, FAKE_SIGNER_REPORT=report)
+        assert result.returncode != 0
+        assert "Verified APK" not in result.stdout

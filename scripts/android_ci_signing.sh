@@ -24,7 +24,10 @@ apk_fingerprint() {
         signer=$(find "$sdk/build-tools" -type f -name apksigner | sort -V | tail -n 1)
         [[ -n "$signer" ]] || fail "Android apksigner not found."
     fi
-    report=$(LC_ALL=C "$signer" verify --print-certs "$apk")
+    # Bash disables errexit in some command substitutions/conditional contexts.
+    # A reported certificate is not proof of a valid APK signature.
+    report=$(LC_ALL=C "$signer" verify --print-certs "$apk") ||
+        fail "APK signature verification failed."
     if grep -qiE 'certificate DN:.*CN[[:space:]]*=[[:space:]]*Android Debug' <<< "$report"; then
         fail "Debug certificate is not an acceptable release signing identity."
     fi
@@ -59,8 +62,8 @@ case "${1:-}" in
         ;;
     verify)
         [[ "$#" == 2 ]] || fail "Usage: android_ci_signing.sh verify APK"
-        expected=$(expected_fingerprint)
-        actual=$(apk_fingerprint "$2")
+        expected=$(expected_fingerprint) || fail "Invalid expected certificate."
+        actual=$(apk_fingerprint "$2") || fail "Cannot verify APK signing identity."
         [[ "$actual" == "$expected" ]] || fail "APK signing certificate mismatch. Refusing publication."
         printf 'Verified APK signing certificate SHA-256: %s\n' "$actual"
         ;;
