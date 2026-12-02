@@ -1,0 +1,54 @@
+name: Android test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-test-apk.yml'
+      - 'app/android/app/src/main/res/mipmap-*/ic_launcher.png'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Fetch packages and generate code
+        working-directory: app
+        run: |
+          flutter pub get
+          dart run build_runner build --delete-conflicting-outputs
+      - name: Build test APK
+        working-directory: app
+        env:
+          TAPITASK_KEYSTORE_B64: ${{ secrets.TAPITASK_KEYSTORE_B64 }}
+          TAPITASK_KEY_PROPERTIES: ${{ secrets.TAPITASK_KEY_PROPERTIES }}
+        run: |
+          set -eu
+          mkdir -p test-apk
+          if [ -n "$TAPITASK_KEYSTORE_B64" ] && [ -n "$TAPITASK_KEY_PROPERTIES" ]; then
+            umask 077
+            printf '%s' "$TAPITASK_KEYSTORE_B64" | base64 -d > android/app/tapitask-release.jks
+            printf '%s\n' "$TAPITASK_KEY_PROPERTIES" > android/app/key.properties
+            flutter build apk --release
+            cp build/app/outputs/flutter-apk/app-release.apk test-apk/tapitask-test-release.apk
+          else
+            echo '::warning::Release signing secrets are unavailable. This debug APK cannot upgrade a differently signed installation.'
+            flutter build apk --debug
+            cp build/app/outputs/flutter-apk/app-debug.apk test-apk/tapitask-test-debug.apk
+          fi
+      - name: Upload test APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: tapitask-android-test
+          path: app/test-apk/*.apk
+          if-no-files-found: error
+          retention-days: 7
