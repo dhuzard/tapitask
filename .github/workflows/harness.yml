@@ -22,14 +22,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check commit messages
-        # Match upstream: exclude the synthetic GitHub PR merge commit,
-        # without exempting any actual commit from the message gate.
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        # head.sha et non HEAD : HEAD est le commit de merge synthétique de
+        # GitHub (refs/pull/N/merge), jamais conforme Conventional Commits.
         run: |
-          set -o pipefail
-          git log --format=%H%x00%B%x00 "$PR_BASE..$PR_HEAD" \
+          git log --format=%H%x00%B%x00 "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" \
             | python3 scripts/check_commits.py -
 
   # Les gates du harness sont testés en continu (review gate, check commits,
@@ -63,7 +59,7 @@ jobs:
             echo "Pas de code frontend — scan ignoré."
             exit 0
           fi
-          npx -y modern-web-guidance@latest legacy-scan . --json > mwg-report.json || true
+          npx -y modern-web-guidance@1.0.2 legacy-scan . --json > mwg-report.json || true
           python3 - <<'EOF'
           import json
           try:

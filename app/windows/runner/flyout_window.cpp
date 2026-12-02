@@ -118,6 +118,9 @@ bool FlyoutWindow::Create(EventCallback on_event) {
   RefreshTheme();
 
   WNDCLASS wc = {};
+  // Force l'invalidate complet du client à chaque resize (évite les
+  // fantômes de pin/open/close/title repositionnés par Layout()).
+  wc.style = CS_HREDRAW | CS_VREDRAW;
   wc.lpfnWndProc = &FlyoutWindow::WndProc;
   wc.hInstance = GetModuleHandle(nullptr);
   wc.lpszClassName = kClassName;
@@ -223,10 +226,13 @@ void FlyoutWindow::BuildControls() {
   title_ = CreateWindowW(L"STATIC", L"Tapitask",
                          WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 0, 0, 120, 30,
                          window_, (HMENU)(INT_PTR)7, nullptr, nullptr);
+  // LVS_OWNERDRAWFIXED : les lignes sont dessinées à la main (DrawListItem)
+  // — le badge d'échéance est en gras sans puce ajoutée par le rendu
+  // standard (correction de la puce doublée).
   items_list_ = CreateWindowExW(
       0, WC_LISTVIEWW, L"",
       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LVS_REPORT |
-          LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
+          LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_OWNERDRAWFIXED,
       0, 0, 100, 100, window_, (HMENU)(INT_PTR)3, nullptr, nullptr);
   ListView_SetExtendedListViewStyle(items_list_,
                                     LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
@@ -375,6 +381,27 @@ void FlyoutWindow::UpdateData(const std::string& payload) {
 }
 
 void FlyoutWindow::RebuildChips(int width) {
+  // C2.5 : pas de destruction/recréation des chips à chaque WM_SIZE —
+  // seulement si la largeur traitée a changé (ou si le jeu de listes a
+  // changé, via UpdateData).
+  size_t sig = 1469598103934665603ull;
+  for (const auto& l : lists_) {
+    for (unsigned char c : l.id) {
+      sig ^= c;
+      sig *= 1099511628211ull;
+    }
+  }
+  if (width == last_chip_width_ && sig == last_chip_sig_) {
+    // L'actif a changé à seul (sig/width identiques) : on invalide les
+    // chips existants, pas de destruction/recréation.
+    if (active_ != last_chip_active_) {
+      last_chip_active_ = active_;
+      for (HWND chip : chips_) InvalidateRect(chip, nullptr, TRUE);
+    }
+    return;
+  }
+  last_chip_width_ = width;
+  last_chip_sig_ = sig;
   for (HWND chip : chips_) {
     hover_.erase(chip);
     DestroyWindow(chip);
@@ -383,6 +410,7 @@ void FlyoutWindow::RebuildChips(int width) {
   // A single pinned list needs no chip — the user knows what they see.
   if (lists_.size() <= 1) {
     chips_rows_ = 0;
+    last_chip_active_ = active_;
     return;
   }
   int x = 8;
@@ -412,6 +440,7 @@ void FlyoutWindow::RebuildChips(int width) {
       chips_rows_++;
     }
   }
+  last_chip_active_ = active_;
 }
 
 void FlyoutWindow::RebuildItems() {
@@ -419,9 +448,9 @@ void FlyoutWindow::RebuildItems() {
   ListView_DeleteAllItems(items_list_);
   int i = 0;
   for (const auto& item : items_) {
-    std::wstring label =
-        ToWide(item.due.empty() ? item.label
-                                : item.label + "  \u2022  " + item.due);
+    // Texte brut : le badge (gras, puce une seule fois) est dessiné par
+    // DrawListItem — plus de concaténation ici.
+    std::wstring label = ToWide(item.label);
     LVITEMW it = {};
     it.mask = LVIF_TEXT;
     it.iItem = i;
@@ -539,6 +568,78 @@ void FlyoutWindow::DrawChip(const DRAWITEMSTRUCT* dis, const ListInfo& list,
   DrawTextW(dc, label.c_str(), -1, &text_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
   SelectObject(dc, old_font);
+}
+
+void FlyoutWindow::DrawListItem(const DRAWITEMSTRUCT* dis) {
+  int idx = (int)dis->itemID;
+  if (items_list_ == nullptr || idx < 0 || idx >= (int)items_.size()) return;
+  const auto& item = items_[idx];
+  HDC dc = dis->hDC;
+  RECT rc = dis->rcItem;
+  const bool selected = (dis->itemState & ODS_SELECTED) != 0;
+  // C2.5 : le fond est TOUTEFOIS peint (accent quand sélectionné, bg sinon)
+  // — le brush de classe seul laisse des traînées à la désélection.
+  const COLORREF row_bg = selected ? (dark_ ? RGB(96, 205, 255) : RGB(0, 120, 212))
+                                   : c_bg_;
+  HBRUSH brush = CreateSolidBrush(row_bg);
+  FillRect(dc, &rc, brush);
+  DeleteObject(brush);
+  const COLORREF text = selected ? RGB(255, 255, 255) : c_text_;
+  // Case (check state), à la position d'avant — dessinée par l'owner car
+  // le contrôle ne dessine plus rien en mode OWNERDRAWFIXED.
+  RECT brc = CheckboxRectFor(rc);
+  DrawFrameControl(dc, &brc, DFC_BUTTON,
+                   DFCS_BUTTONCHECK |
+                       (ListView_GetCheckState(items_list_, idx) ? DFCS_CHECKED
+                                                                 : 0));
+  // Badge d'échéance à droite, en gras, dans le même run « •  <due> » —
+  // la puce est ajoutée une seule fois ici (celle du retard vient de l10n).
+  const std::wstring due = ToWide(item.due);
+  int due_w = 0;
+  std::wstring due_run;
+  if (!due.empty()) {
+    // Le retard arrive avec sa puce l10n (« •  en retard ») : on ne
+    // préfixe une puce que si due n'en contient pas (échéance future).
+    due_run = due.find(L"\u2022") == std::wstring::npos ? L"  \u2022  " + due
+                                                        : due;
+    HGDIOBJ old_font = SelectObject(dc, font_bold_);
+    SIZE sz = {};
+    GetTextExtentPoint32W(dc, due_run.c_str(), (int)due_run.size(), &sz);
+    SelectObject(dc, old_font);
+    due_w = sz.cx + 4;
+  }
+  // C2.5 : le run due ne chevauche JAMAIS la case à cocher, même fenêtre
+  // étroite : drc.left = max(fin de la case + padding, droite - due_w).
+  const int due_left =
+      due_w > 0 ? std::max(rc.right - due_w, brc.right + 2) : rc.right;
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, text);
+  // Label : ellipsis-friendly comme avant (DT_PATH_ELLIPSIS), en font_.
+  RECT lrc = rc;
+  lrc.left = brc.right + 2;
+  if (due_w > 0) lrc.right = due_left;
+  HGDIOBJ old_font = SelectObject(dc, font_);
+  DrawTextW(dc, ToWide(item.label).c_str(), -1, &lrc,
+            DT_SINGLELINE | DT_PATH_ELLIPSIS);
+  // Le run due peut être tronqué s'il dépasse la largeur restante.
+  if (due_w > 0) {
+    RECT drc = rc;
+    drc.left = due_left;
+    SelectObject(dc, font_bold_);
+    DrawTextW(dc, due_run.c_str(), -1, &drc, DT_SINGLELINE | DT_END_ELLIPSIS);
+  }
+  SelectObject(dc, old_font);
+}
+
+RECT FlyoutWindow::CheckboxRectFor(const RECT& item_rect) const {
+  // Rect exact de la case à cocher dessinée par DrawListItem, pour un item
+  // dont le rect ligne (coords client) est `item_rect`. Centrée
+  // verticalement, 16px, offset gauche +2 — IDENTIQUE à DrawListItem.
+  const int box = 16;
+  const int box_top =
+      item_rect.top + (item_rect.bottom - item_rect.top - box) / 2;
+  return {item_rect.left + 2, box_top, item_rect.left + 2 + box,
+          box_top + box};
 }
 
 void FlyoutWindow::DoQuickAdd() {
@@ -684,6 +785,10 @@ LRESULT FlyoutWindow::MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
         }
         return TRUE;
       }
+      if (dis->CtlID == 3 && dis->hwndItem == items_list_) {  // items
+        DrawListItem(dis);
+        return TRUE;
+      }
       return TRUE;
     }
     case WM_COMMAND: {
@@ -722,6 +827,30 @@ LRESULT FlyoutWindow::MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
                 SendEvent(checked ? "check" : "uncheck",
                           items_[nmlv->iItem].id);
               }
+            }
+          }
+        } else if (nm->code == NM_CLICK) {
+          const auto* click = reinterpret_cast<NMITEMACTIVATE*>(lparam);
+          LVHITTESTINFO hit = {};
+          hit.pt = click->ptAction;
+          const int index = ListView_HitTest(items_list_, &hit);
+          if (index >= 0 && index < static_cast<int>(items_.size())) {
+            RECT item_rect = {};
+            ListView_GetItemRect(items_list_, index, &item_rect,
+                                 LVIR_BOUNDS);
+            RECT box = CheckboxRectFor(item_rect);
+            if (PtInRect(&box, click->ptAction)) {
+              // Clic précis sur la case : toggle manuel, le natif est
+              // peu fiable avec LVS_EX_FULLROWSELECT (cf. spec).
+              BOOL was_checked = ListView_GetCheckState(items_list_, index);
+              ListView_SetCheckState(items_list_, index, !was_checked);
+              // ListView_SetCheckState déclenche LVN_ITEMCHANGED → le
+              // handler existant (suppress_check_events_, comparaison à
+              // items_[index].done) envoie check/uncheck — rien à
+              // dupliquer ici.
+            } else {
+              Hide();
+              SendEvent("openTask", items_[index].id);
             }
           }
         } else if (nm->code == NM_RCLICK) {

@@ -1,11 +1,12 @@
-import "package:material_ui/material_ui.dart";
 import "package:flutter/services.dart";
+import "package:material_ui/material_ui.dart";
 
 import "../data/database.dart";
 import "../state/app_state.dart";
 import "admin_screen.dart";
 import "due_format.dart";
 import "due_picker.dart";
+import "task_details.dart";
 import "list_dialogs.dart";
 import "list_screen.dart";
 import "search_screen.dart";
@@ -44,9 +45,14 @@ class _HomeScreenState extends State<HomeScreen> {
     ],
   };
 
+  late final Stream<List<LocalList>> _listsStream;
+
   @override
   void initState() {
     super.initState();
+    // 3.1 (prod3) : le flux watch() est créé une seule fois — recréé à
+    // chaque build, il faisait flasher l'état vide.
+    _listsStream = widget.state.db.watchVisibleLists();
     widget.state.addListener(_onChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _maybeQuickAdd());
   }
@@ -60,6 +66,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     widget.state.removeListener(_onChanged);
+    _newList.dispose(); // 3.2 (prod3) : jamais disposé.
     super.dispose();
   }
 
@@ -258,7 +265,8 @@ class _HomeScreenState extends State<HomeScreen> {
     if (result == null || result.text.trim().isEmpty) return;
     _lastTaskListId = result.listId;
     await widget.state
-        .addQuickItems(result.listId, result.text, dueDate: result.due);
+        .addQuickItems(result.listId, result.text,
+            dueDate: result.due?.date, dueDay: result.due?.day);
   }
 
   Future<void> _promptNewList() async {
@@ -324,12 +332,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Color? _parseColor(String? hex) {
-    if (hex == null) return null;
-    final v = int.tryParse(hex.replaceFirst("#", "0xFF"));
-    return v == null ? null : Color(v);
-  }
-
   @override
   Widget build(BuildContext context) {
     final state = widget.state;
@@ -346,7 +348,10 @@ class _HomeScreenState extends State<HomeScreen> {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: const TapitaskBrand(),
+          title: Text("Tapitask",
+              maxLines: 1, overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  color: scheme.onSurface, fontWeight: FontWeight.w600)),
           actions: [
             IconButton(
               icon: const Icon(Icons.checklist),
@@ -357,6 +362,11 @@ class _HomeScreenState extends State<HomeScreen> {
               icon: const Icon(Icons.today_outlined),
               tooltip: S.today,
               onPressed: () => Navigator.pushNamed(context, "/today"),
+            ),
+            IconButton(
+              icon: const Icon(Icons.calendar_month_outlined),
+              tooltip: S.calendar,
+              onPressed: () => Navigator.pushNamed(context, "/calendar"),
             ),
             IconButton(
               icon: const Icon(Icons.search),
@@ -385,7 +395,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         body: StreamBuilder<List<LocalList>>(
-          stream: state.db.watchVisibleLists(),
+          stream: _listsStream,
           initialData: const [],
           builder: (context, snapshot) {
             final lists = snapshot.data ?? [];
@@ -537,7 +547,9 @@ class _HomeScreenState extends State<HomeScreen> {
         await state.api
             .post("/lists/${list.id}/members", {"email": result.trim()});
         ok++;
-      } catch (_) {}
+      } catch (e) {
+        debugPrint("tapitask: share list failed: $e");
+      }
     }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -580,8 +592,8 @@ class _HomeScreenState extends State<HomeScreen> {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(
-            color: _parseColor(list.color) ?? scheme.outlineVariant,
-            width: _parseColor(list.color) != null ? 1.5 : 1),
+            color: parseColor(list.color) ?? scheme.outlineVariant,
+            width: parseColor(list.color) != null ? 1.5 : 1),
       ),
       child: Column(
         children: [
@@ -592,7 +604,7 @@ class _HomeScreenState extends State<HomeScreen> {
           height: 12,
           margin: const EdgeInsets.only(right: 4),
           decoration: BoxDecoration(
-            color: _parseColor(list.color) ?? scheme.outline,
+            color: parseColor(list.color) ?? scheme.outline,
             shape: BoxShape.circle,
           ),
         ),
@@ -720,7 +732,7 @@ class _HomeScreenState extends State<HomeScreen> {
               value: "color",
               child: Row(children: [
                 Icon(Icons.palette_outlined,
-                    color: _parseColor(list.color)),
+                    color: parseColor(list.color)),
                 const SizedBox(width: 12),
                 Text(S.color),
               ]),
@@ -803,25 +815,40 @@ class _HomeScreenState extends State<HomeScreen> {
                 color: scheme.outlineVariant.withValues(alpha: 0.5)),
             for (final item in shown)
               InkWell(
-                onTap: () => state.toggleItem(item.id, true),
+                onTap: () => showTaskDetails(context, state, item),
                 child: Padding(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
                   child: Row(
                     children: [
-                      Icon(Icons.check_box_outline_blank,
-                          size: 17, color: scheme.outline),
+                      Checkbox(
+                        value: item.done,
+                        semanticLabel: item.label,
+                        visualDensity: VisualDensity.compact,
+                        onChanged: (value) => state.toggleItem(item.id, value == true),
+                      ),
                       const SizedBox(width: 10),
                       Expanded(
-                          child: Text(item.label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 13.5))),
-                      if (state.dueSuffix(item)
-                          case final badge? when badge.isNotEmpty)
-                        Text(badge,
-                            style: TextStyle(
-                                fontSize: 11.5, color: scheme.outline)),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                  child: Text(item.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          const TextStyle(fontSize: 13.5))),
+                              if (state.dueSuffix(item)
+                                  case final badge? when badge.isNotEmpty)
+                                ...[
+                                  const SizedBox(width: 8),
+                                  Text(badge,
+                                      style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: scheme.outline)),
+                                ],
+                            ],
+                          )),
                     ],
                   ),
                 ),
@@ -851,7 +878,7 @@ class _TemplateChoice {
 class _NewTask {
   final String text;
   final String listId;
-  final DateTime? due;
+  final DueChoice? due;
   const _NewTask(this.text, this.listId, this.due);
 }
 
@@ -869,7 +896,7 @@ class _NewTaskDialog extends StatefulWidget {
 class _NewTaskDialogState extends State<_NewTaskDialog> {
   final _text = TextEditingController();
   late String _listId = widget.initialListId;
-  DateTime? _due;
+  DueChoice? _due;
 
   @override
   void dispose() {
@@ -880,8 +907,9 @@ class _NewTaskDialogState extends State<_NewTaskDialog> {
   Future<void> _pickDue() async {
     final first = _text.text.trim().split("\n").first;
     final choice =
-        await chooseDueDate(context, first.isEmpty ? S.newTask : first, _due);
-    if (choice != null && mounted) setState(() => _due = choice.date);
+        await chooseDueDate(context, first.isEmpty ? S.newTask : first, _due?.date,
+            allDay: _due?.allDay ?? true);
+    if (choice != null && mounted) setState(() => _due = choice.date == null ? null : choice);
   }
 
   void _submit() =>
@@ -933,7 +961,8 @@ class _NewTaskDialogState extends State<_NewTaskDialog> {
                 avatar: Icon(_due == null ? Icons.event_outlined : Icons.event,
                     size: 18,
                     color: _due == null ? scheme.outline : scheme.primary),
-                label: Text(_due == null ? S.setDueDate : dueLabel(_due!, withTime: true)),
+                label: Text(_due == null ? S.setDueDate : dueLabel(_due!.date!,
+                    withTime: true, allDay: _due!.allDay)),
                 onPressed: _pickDue,
                 onDeleted: _due == null ? null : () => setState(() => _due = null),
               ),
