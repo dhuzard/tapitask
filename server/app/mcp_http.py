@@ -17,10 +17,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .db import get_session
 from .deps import Principal, accessible_list, get_principal
 from .models import Role
-from .schemas import ApiKeyIn
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
 
@@ -85,6 +83,7 @@ REPLY_TIMEOUT = 5.0  # seconds to wait for room on a saturated stream
 class _Session:
     user_id: str
     queue: asyncio.Queue
+    api_key_id: str | None = None
 
 
 # One entry per open SSE connection (not per user): two agents on the same
@@ -95,13 +94,18 @@ _sessions: dict[str, _Session] = {}
 
 def _resolve_session(session_id: str | None, principal: Principal) -> _Session | None:
     user_id = str(principal.user_id)
+    key_id = str(principal.api_key_id) if principal.api_key_id is not None else None
+    # API-key and JWT sessions must never share reply queues, even for the
+    # same user. A second key (including one with the same scope) is distinct.
+    def matches(session: _Session) -> bool:
+        return session.user_id == user_id and session.api_key_id == key_id
+
     if session_id is not None:
         session = _sessions.get(session_id)
-        # Another user's session id is answered exactly like an unknown one.
-        return session if session is not None and session.user_id == user_id else None
-    # Clients written before sessionId existed: newest stream of this user.
+        return session if session is not None and matches(session) else None
+    # Legacy clients may omit sessionId; only consider matching credentials.
     for session in reversed(list(_sessions.values())):
-        if session.user_id == user_id:
+        if matches(session):
             return session
     return None
 
@@ -110,7 +114,10 @@ def _resolve_session(session_id: str | None, principal: Principal) -> _Session |
 async def sse(request: Request, principal: Principal = Depends(get_principal)):
     session_id = uuid.uuid4().hex
     q: asyncio.Queue = asyncio.Queue(maxsize=100)
-    _sessions[session_id] = _Session(user_id=str(principal.user_id), queue=q)
+    _sessions[session_id] = _Session(
+        user_id=str(principal.user_id), queue=q,
+        api_key_id=str(principal.api_key_id) if principal.api_key_id is not None else None,
+    )
     endpoint = f"{request.scope.get('root_path', '')}/mcp/messages?sessionId={session_id}"
 
     async def event_stream():
@@ -197,7 +204,7 @@ async def _call_tool(principal: Principal, name: str, args: dict[str, Any]) -> s
     from uuid import UUID
 
     from .db import SessionLocal
-    from .models import Checklist, Item, ListMember
+    from .models import Checklist, Item
     from sqlalchemy import select
 
     def _uuid(value: str) -> UUID:
@@ -205,26 +212,14 @@ async def _call_tool(principal: Principal, name: str, args: dict[str, Any]) -> s
 
     async with SessionLocal() as session:
         if name == "list_lists":
-            # list_lists is already scoped to owned + shared lists; no per-list
-            # gate needed.
-            owned = await session.execute(
-                select(Checklist).where(
-                    Checklist.owner_id == principal.user_id, Checklist.deleted.is_(False))
-            )
-            rows = [
-                {"id": str(c.id), "title": c.title, "role": "owner"}
-                for c in owned.scalars()
-            ]
-            shared = await session.execute(
-                select(ListMember, Checklist)
-                .join(Checklist, Checklist.id == ListMember.list_id)
-                .where(ListMember.user_id == principal.user_id, Checklist.deleted.is_(False))
-            )
-            rows += [
-                {"id": str(c.id), "title": c.title, "role": m.role.value}
-                for m, c in shared.all()
-            ]
-            return json.dumps(rows)
+            # Reuse REST discovery: both transports enforce the same scope,
+            # membership and deleted-list checks.
+            from .routers.lists import my_lists
+            rows = await my_lists(principal=principal, session=session)
+            return json.dumps([
+                {"id": str(row.id), "title": row.title, "role": row.role}
+                for row in rows
+            ])
         if name == "get_summary":
             # A principal may only summarise a list it can access (owner,
             # member, or within an API key's list_scope).

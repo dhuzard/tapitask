@@ -19,12 +19,14 @@ bearer = HTTPBearer(auto_error=False)
 
 class Principal:
     def __init__(self, user_id: UUID, read_only: bool = False, via: str = "jwt",
-                 is_admin: bool = False, list_scope: UUID | None = None):
+                 is_admin: bool = False, list_scope: UUID | None = None,
+                 api_key_id: UUID | None = None):
         self.user_id = user_id
         self.read_only = read_only
         self.via = via
-        self.is_admin = is_admin
+        self.is_admin = is_admin if via == "jwt" else False
         self.list_scope = list_scope
+        self.api_key_id = api_key_id
 
 
 class RateLimiter:
@@ -102,7 +104,7 @@ async def get_principal(
         if owner is None or not owner.is_active:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account disabled")
         principal = Principal(api_key.user_id, read_only=api_key.read_only, via="api_key",
-                              is_admin=owner.is_admin, list_scope=api_key.list_scope)
+                              list_scope=api_key.list_scope, api_key_id=api_key.id)
     else:
         try:
             payload = decode_token(token, "access")
@@ -122,7 +124,14 @@ async def get_principal(
     return principal
 
 
-async def require_admin(principal: Principal = Depends(get_principal)) -> Principal:
+async def require_jwt(principal: Principal = Depends(get_principal)) -> Principal:
+    """API credentials are data-plane credentials, not account sessions."""
+    if principal.via != "jwt":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Account session required")
+    return principal
+
+
+async def require_admin(principal: Principal = Depends(require_jwt)) -> Principal:
     if not principal.is_admin:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
     return principal
@@ -131,6 +140,13 @@ async def require_admin(principal: Principal = Depends(get_principal)) -> Princi
 async def require_write(principal: Principal = Depends(get_principal)) -> Principal:
     if principal.read_only:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Read-only credentials")
+    return principal
+
+
+async def require_unscoped_write(principal: Principal = Depends(require_write)) -> Principal:
+    """A list-scoped credential may mutate items, not the list itself."""
+    if principal.list_scope is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Scoped API key cannot manage lists")
     return principal
 
 

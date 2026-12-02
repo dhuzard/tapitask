@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..events import hub
 from ..db import get_session
-from ..deps import Principal, RateLimiter, client_key, get_principal, require_write
+from ..deps import Principal, RateLimiter, client_key, require_jwt
 from ..models import RefreshToken, User, utcnow
 from ..schemas import (
     UserSettingsIn,
@@ -188,7 +188,7 @@ async def refresh(data: RefreshIn, session: AsyncSession = Depends(get_session))
 
 
 @router.get("/me", response_model=UserOut)
-async def me(principal: Principal = Depends(get_principal), session: AsyncSession = Depends(get_session)):
+async def me(principal: Principal = Depends(require_jwt), session: AsyncSession = Depends(get_session)):
     result = await session.execute(select(User).where(User.id == principal.user_id))
     user = result.scalar_one_or_none()
     if user is None:
@@ -203,7 +203,7 @@ async def me(principal: Principal = Depends(get_principal), session: AsyncSessio
 @router.patch("/me", response_model=UserOut)
 async def update_settings(
     data: UserSettingsIn,
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     result = await session.execute(select(User).where(User.id == principal.user_id))
@@ -247,7 +247,7 @@ async def resend_verification(
 
 @router.post("/totp/setup", response_model=TotpSetupOut)
 async def totp_setup(
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     """Generate a TOTP secret (not yet active until /totp/enable with a valid code)."""
@@ -264,7 +264,7 @@ async def totp_setup(
 @router.post("/totp/enable", status_code=status.HTTP_204_NO_CONTENT)
 async def totp_enable(
     data: TotpEnableIn,
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     result = await session.execute(select(User).where(User.id == principal.user_id))

@@ -8,7 +8,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_session
-from ..deps import Principal, accessible_list, get_principal, require_write
+from ..deps import (
+    Principal, accessible_list, get_principal, require_jwt,
+    require_unscoped_write, require_write,
+)
 from ..models import Checklist, Item, ListMember, Role, utcnow
 from ..schemas import (
     ChecklistIn,
@@ -89,13 +92,9 @@ async def my_lists(
 @router.post("", response_model=ChecklistOut, status_code=status.HTTP_201_CREATED)
 async def create_list(
     data: ChecklistIn,
-    principal: Principal = Depends(require_write),
+    principal: Principal = Depends(require_unscoped_write),
     session: AsyncSession = Depends(get_session),
 ):
-    if principal.list_scope is not None:
-        # A scoped key is bound to its single list: no creation outside it
-        # (Strix vuln-0002).
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "API key scoped to another list")
     checklist = Checklist(owner_id=principal.user_id, title=data.title, color=data.color, folder=data.folder)
     session.add(checklist)
     await session.commit()
@@ -271,7 +270,7 @@ async def delete_item(
 @router.delete("/{list_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_list(
     list_id: UUID,
-    principal: Principal = Depends(require_write),
+    principal: Principal = Depends(require_unscoped_write),
     session: AsyncSession = Depends(get_session),
 ):
     checklist, _ = await accessible_list(list_id, principal, session)
@@ -289,7 +288,7 @@ async def delete_list(
 async def rename_list(
     list_id: UUID,
     data: ChecklistIn,
-    principal: Principal = Depends(require_write),
+    principal: Principal = Depends(require_unscoped_write),
     session: AsyncSession = Depends(get_session),
 ):
     checklist, _ = await accessible_list(list_id, principal, session, min_role=Role.editor)
@@ -474,7 +473,7 @@ async def purge_done_items(
 async def create_hook(
     list_id: UUID,
     data: WebhookIn,
-    principal: Principal = Depends(require_write),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     await accessible_list(list_id, principal, session, min_role=Role.editor)
@@ -492,7 +491,7 @@ async def create_hook(
 @router.get("/{list_id}/hooks", response_model=list[WebhookOut])
 async def list_hooks(
     list_id: UUID,
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     checklist, _ = await accessible_list(list_id, principal, session)
@@ -511,7 +510,7 @@ async def list_hooks(
 async def delete_hook(
     list_id: UUID,
     hook_id: UUID,
-    principal: Principal = Depends(require_write),
+    principal: Principal = Depends(require_jwt),
     session: AsyncSession = Depends(get_session),
 ):
     await accessible_list(list_id, principal, session, min_role=Role.editor)
