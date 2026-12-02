@@ -63,6 +63,12 @@ class ListWidgetProvider : AppWidgetProvider() {
                 bindOpen(context, views, null)
                 views.setViewVisibility(R.id.widget_prev, android.view.View.GONE)
                 views.setViewVisibility(R.id.widget_next, android.view.View.GONE)
+                // 2.1 (prod3) : masquer les items ET signaler le changement —
+                // sans notifyAppWidgetViewDataChanged, les anciens items
+                // restent affichés (adapter non rappelé).
+                views.setViewVisibility(R.id.widget_items, android.view.View.GONE)
+                appWidgetManager.notifyAppWidgetViewDataChanged(
+                    appWidgetId, R.id.widget_items)
                 appWidgetManager.updateAppWidget(appWidgetId, views)
             }
             return
@@ -85,6 +91,7 @@ class ListWidgetProvider : AppWidgetProvider() {
         const val ACTION_CYCLE = "com.tapitask.tapitask.action.CYCLE_LIST"
         const val ACTION_TOGGLE = "com.tapitask.tapitask.action.TOGGLE_ITEM"
         const val EXTRA_ITEM_ID = "item_id"
+        const val EXTRA_OPEN_TASK = "open_task"
         const val EXTRA_LIST_INDEX = "list_index"
         const val EXTRA_DIRECTION = "direction"
 
@@ -219,6 +226,9 @@ class ListWidgetProvider : AppWidgetProvider() {
             PendingIntent.getBroadcast(context, 0,
                 Intent(context, ListWidgetProvider::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE))
+        // 2.1 (prod3) : re-afficher si le widget a passé par l'état
+        // « aucune liste » (GONE dans la branche total == 0).
+        views.setViewVisibility(R.id.widget_items, android.view.View.VISIBLE)
         views.setRemoteAdapter(R.id.widget_items,
             Intent(context, WidgetItemsRemoteViewsService::class.java)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId))
@@ -266,8 +276,16 @@ class ListWidgetProvider : AppWidgetProvider() {
                 // les prefs partagées, un item_id factice est ignoré.
                 val itemId = intent.getStringExtra(EXTRA_ITEM_ID)
                 if (itemId != null && ITEM_ID_REGEX.matches(itemId)) {
-                    checkItem(context, itemId)
-                    triggerUpdate(context)
+                    if (intent.getBooleanExtra(EXTRA_OPEN_TASK, false)) {
+                        context.startActivity(Intent(context, MainActivity::class.java).apply {
+                            action = TapitaskActions.ACTION_LAUNCH
+                            data = Uri.parse("tapitask://task?item=$itemId")
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        })
+                    } else {
+                        checkItem(context, itemId)
+                        triggerUpdate(context)
+                    }
                 }
             }
         }
@@ -280,8 +298,10 @@ class ListWidgetProvider : AppWidgetProvider() {
             (done + itemId).joinToString(",")).apply()
         val toggled = prefs.getString("widget_toggled", "") ?: ""
         if (itemId !in toggled.split(',')) {
-            prefs.edit().putString("widget_toggled",
-                if (toggled.isEmpty()) itemId else "$toggled,$itemId").apply()
+            prefs.edit()
+                .putString("widget_toggled", if (toggled.isEmpty()) itemId else "$toggled,$itemId")
+                .putString("widget_completed_at_$itemId", System.currentTimeMillis().toString())
+                .apply()
         }
     }
 

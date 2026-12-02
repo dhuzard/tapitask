@@ -17,6 +17,18 @@ dart run build_runner build --delete-conflicting-outputs
 flutter run -d windows     # ou -d android
 ```
 
+## Configurer Google Tasks sur Android
+
+1. Activez l’API Google Tasks dans le projet Google Cloud de Tapitask. [Console Google Cloud](https://console.cloud.google.com/apis/library/tasks.googleapis.com)
+2. Configurez l’audience et le consentement OAuth, puis ajoutez le scope `https://www.googleapis.com/auth/tasks` dans **Data Access**. En mode **Testing**, ajoutez les comptes des testeurs. Pour une diffusion publique, suivez la procédure de Google. [Vérification OAuth](https://support.google.com/cloud/answer/13464321)
+3. Dans **Clients**, créez un client OAuth Android pour `com.tapitask.tapitask` avec le SHA-1 du certificat qui signe l’APK distribué. Pour un APK de développement, enregistrez également le SHA-1 du certificat debug (`./gradlew :app:signingReport` depuis `app/android`). [Configuration OAuth Android](https://developer.android.com/identity/authorization#set-up-your-google-cloud-console-project)
+
+Le SHA-1 vérifié sur l’APK officiel v0.5.0 est `F4:E5:AA:41:09:7E:8B:1A:E1:38:AE:C0:07:77:05:A9:8F:CD:DB:DB`.
+
+L’envoi crée des copies avec le titre, les notes, le jour d’échéance et l’état coché. Les sous-tâches sont copiées comme tâches indépendantes. Un nouvel envoi crée de nouvelles copies.
+
+Lorsqu’une heure est définie, Tapitask l’ajoute aux notes de la copie si la place le permet. Pour la programmer dans Google Tasks, choisissez l’heure dans l’application Google Tasks.
+
 ## Fonctionnalités
 
 - **Offline-first** : chaque action (créer, cocher, éditer, supprimer) est appliquée
@@ -34,6 +46,16 @@ flutter run -d windows     # ou -d android
   URL serveur configurable.
 - **Partage** : bouton « Partager » sur une liste → code d'invitation, email avec rôle
   viewer/editor, membres, retrait.
+- Sur **Android**, faites un appui long sur une tâche pour l’envoyer vers Google
+  Tasks. Le menu ⋮ d'une liste permet d'envoyer toutes ses tâches à faire.
+  Choisissez la liste Google de destination et confirmez l'envoi.
+- **Importer depuis Google Tasks** dans le menu ⋮ copie les tâches de la liste Google choisie, y compris les tâches terminées, les notes, les liens et les jours d’échéance. Relancer le même import ajoute uniquement les tâches inédites dans la liste Tapitask.
+- Touchez le titre d’une tâche pour afficher ses détails, modifier ses notes ou ouvrir un lien. La case coche la tâche. Les tâches terminées sont barrées et regroupées en bas de la liste. Le menu ⋮ permet de les masquer.
+- Ouvrez **Calendrier** depuis l’accueil pour afficher un mois, une semaine ou un à quatre jours. Les filtres affichent les tâches planifiées, terminées ou les deux. Le calendrier utilise la date de fin enregistrée ou, pour les anciennes tâches terminées, leur échéance si elle existe.
+- Une échéance est définie pour la journée. Rouvrez le sélecteur et choisissez **Ajouter une heure** pour préciser l’heure. La synchronisation des jours d’échéance nécessite la mise à jour du serveur.
+- **Export / Import** : menu « Exporter / Importer » sur une liste (JSON, Markdown
+  Obsidian, CSV) + export global (Tout exporter JSON/CSV) et import dans les réglages.
+  L'import (JSON ou Markdown) crée toujours de **nouvelles** listes (jamais de merge).
 - **Windows** : icône systray, volet rapide ancré près de la systray (Win32 natif),
   ajout rapide, listes épinglées en chips, épingle « toujours visible ».
 - **Android** : widgets d'écran d'accueil (voir plus bas).
@@ -53,7 +75,7 @@ Les deux providers sont **livrés dans le dépôt**
 Les layouts sont dans `app/android/app/src/main/res/layout/`
 (`list_widget.xml`, `quickadd_widget.xml`), les infos dans `res/xml/`.
 
-Le widget lit les données posées par `HomeWidgetService` (prefs partagées — cache
+Le widget lit les données posées par `WidgetService` (prefs partagées — cache
 local, fonctionne hors ligne) et se rafraîchit après chaque synchro / toggle / ajout.
 
 ## Tray Windows
@@ -74,33 +96,34 @@ local, fonctionne hors ligne) et se rafraîchit après chaque synchro / toggle /
 
 ```
 lib/
-├── main.dart               # bootstrap, observers (resume → sync/toggles), providers
-├── app.dart                # MaterialApp, thème, routes
-├── l10n/                   # localisation (fr/en)
-├── models/                 # List, Item, Subtask (entités métier)
-├── state/                  # AppController + AppService (actions, synchro, widgets)
+├── main.dart               # bootstrap, thème, observers (resume → sync/toggles), routes
+├── l10n/s.dart             # localisation (fr/en)
+├── state/
+│   ├── app_state.dart      # AppState : actions, synchro, widgets, parseur de dates/j+N
+│   └── widget_intent.dart  # deep-link widget → app
 ├── data/
-│   ├── database.dart       # base locale Drift/SQLite
-│   ├── api_client.dart     # HTTP + JWT + refresh automatique
-│   └── sync_service.dart   # synchro delta + WebSocket
+│   ├── database.dart       # base locale Drift/SQLite (LocalLists / LocalItems)
+│   ├── api_client.dart     # HTTP + JWT + refresh automatique + export/import (corps brut)
+│   ├── sync_service.dart   # synchro delta + WebSocket
+│   ├── connection/         # ouverture de la DB : native / web (WASM) / unsupported
+│   └── update_service.dart # in-app update (+ android_updater, windows_updater, app_version)
 ├── ui/
 │   ├── home_screen.dart    # liste des listes + vues transverses
-│   ├── list_screen.dart    # écran d'une liste (items, échéances, notes)
+│   ├── list_screen.dart    # écran d'une liste (items, échéances, notes, menu Exporter/Importer)
 │   ├── today_screen.dart   # « Aujourd'hui » : dus / en retard, toutes listes
 │   ├── todo_all_screen.dart# « À faire » : non cochés groupés par liste
-│   ├── settings_screen.dart# réglages par utilisateur + thème
+│   ├── search_screen.dart  # recherche
+│   ├── settings_screen.dart# réglages + export/import global
+│   ├── share_screen.dart   # partage (invitations, membres, rôles)
+│   ├── admin_screen.dart   # admin (comptes, audit)
 │   ├── login_screen.dart   # login / invite / URL serveur
-│   └── widgets.dart        # widgets partagés (tile, icône d'échéance…)
-├── widgets/
-│   └── home_widget.dart    # bridge Dart ↔ natif (prefs partagées, toggles)
+│   └── list_dialogs / due_picker / due_format / update_dialog
 ├── platform/
-│   ├── tray_controller.dart# icône systray + menu
-│   └── flyout_bridge.dart  # channel natif → volet Win32
-├── utils/
-│   ├── date_parser.dart    # « demain », « vendredi », j+N
-│   ├── repeat_parser.dart  # récurrences
-│   └── due_keywords.dart   # mots-clés d'échéance personnels
-└── theme/                  # thèmes clair/sombre
+│   ├── tray_controller.dart# icône systray + menu (+ tray_controller_web : no-op)
+│   ├── flyout_bridge.dart  # channel natif → volet Win32
+│   ├── widget_service.dart # bridge Dart ↔ natif Android (prefs partagées, toggles)
+│   ├── file_service.dart   # export/import de fichiers (dialog natif, web inclus)
+│   └── update_opener_*     # ouvrir le store / le téléchargement (update)
 ```
 
 ### Natif
@@ -118,8 +141,8 @@ Chaque action est **appliquée d'abord en local** (SQLite) et notifiée immédia
 
 ## Tests
 
-31 tests Dart couvrant synchro, parseurs, widget intent/toggles, deep-link ＋,
-icône d'échéance, overflow du titre de liste, lancement du widget.
+139 tests Dart couvrant synchro, parseurs, widgets, export/import, update,
+partage, admin/audit, deep-link, icône d'échéance, lancement du widget.
 
 ```bash
 # Prérequis système (Linux) : les plugins tray desktop déclenchent un build

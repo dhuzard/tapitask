@@ -7,11 +7,14 @@ import "package:flutter/scheduler.dart";
 import "package:flutter/services.dart";
 import "package:drift/drift.dart";
 import "package:shared_preferences/shared_preferences.dart";
+import "package:uuid/uuid.dart";
 
 import "../data/api_client.dart";
 import "../l10n/s.dart";
 import "../data/database.dart";
+import "../data/google_tasks_api.dart";
 import "../data/sync_service.dart";
+import "../data/update_service.dart";
 import "../ui/due_format.dart";
 
 import "../platform/alert_service.dart";
@@ -22,16 +25,32 @@ import "widget_intent.dart";
 class AppState extends ChangeNotifier {
   final AppDb db;
   AppState({AppDb? db}) : db = db ?? AppDb();
-  late final ApiClient api;
+  /// Seam test (D-7, spec 2026-11-25) : posé par [init] (ApiClient.load),
+  /// assignable pour que les widget tests injectent un client espion.
+  late ApiClient api;
   late final SyncService sync;
 
-  bool ready = false;
-  String? error;
   bool isAdmin = false;
+  /// Profil serveur (GET /auth/me) : email du compte, changement en attente,
+  /// 2FA activée (le dialogue de changement d'email en dépend).
+  String? email;
+  String? pendingEmail;
+  bool totp = false;
   bool quickAddRequested = false;
+  LocalItem? requestedTask;
   String? quickAddListId;
   StreamSubscription<Uri?>? _widgetClickSub;
   final MethodChannel _widgetChannel = MethodChannel("com.tapitask/tapitask/widget");
+
+  /// A2 : MAJ trouvée par le check de boot (main.dart) — présentée par
+  /// ChecklistsApp en post-frameCallback, desktop uniquement.
+  UpdateInfo? pendingBootUpdate;
+
+  /// Seam : posé par main() (le check de boot est hors de la classe).
+  void setPendingBootUpdate(UpdateInfo info) {
+    pendingBootUpdate = info;
+    notifyListeners();
+  }
 
   /// Per-user feature toggles (server-side, synced between devices).
   Map<String, dynamic> settings = {
@@ -51,11 +70,10 @@ class AppState extends ChangeNotifier {
     "compact_due": true,
     "flyout_open_button": true,
     "start_hidden": false,
-    "compact_delete": true,
     // Volet/widget : masquer les items cochés. App : même feature, réglage
     // distinct (lot W — le réglage app ne pilote pas les surfaces compactes).
     "hide_done": true,
-    "hide_done_app": true,
+    "hide_done_app": false,
   };
   final List<void Function()> _undoStack = [];
 
@@ -79,9 +97,6 @@ class AppState extends ChangeNotifier {
   /// Échéances affichées dans le volet / widget.
   bool get compactDueDates => settings["compact_due"] != false;
 
-  /// Poubelle visible dans le volet.
-  bool get compactDelete => settings["compact_delete"] != false;
-
   /// [lightweight] skips everything network-related (full sync, profile,
   /// alerts, widget-launch URI): used by the Windows flyout, which must be
   /// instant and only reads/writes the local database.
@@ -90,23 +105,23 @@ class AppState extends ChangeNotifier {
     await _loadDefaultList();
     sync = SyncService(
         api: api, db: db, onChanged: notifyListeners, onSynced: _refreshWidget);
+    // 1.4 (prod3) : session expirée (refresh 401) → état déconnecté.
+    api.onSessionExpired = handleSessionExpired;
+    // C1.6 : les réglages en cache sont TOUJOURS appliqués au démarrage
+    // (et non seulement en mode lightweight) : theme/lang/folders/…
+    // survivent à un démarrage hors-ligne.
+    await _loadCachedSettings();
     if (lightweight) {
       // The flyout reads the locally cached settings (written by the main
       // window on every profile reload / settings save) — no network needed.
-      await _loadCachedSettings();
-      ready = true;
       notifyListeners();
       return;
     }
+    // C1.6 : init ne bloque que sur la partie locale — la partie réseau
+    // (fullSync, profil, realtime, alertes) tourne en tâche de fond
+    // non fatale ; runApp n'attend plus un serveur muet.
+    unawaited(_initNetwork());
     await applyWidgetToggles();
-    await sync.init();
-    await reloadProfile();
-    await _refreshWidget();
-    if (featureAlerts && settings["notify_app"] != false) {
-      await AlertService.ensureInitialized();
-      final due = await db.dueItems();
-      await AlertService.notifyDueToday(due);
-    }
     // Sur web : pas de widget, rien à rejouer (defaultTargetPlatform est
     // android sur web, d'où le garde kIsWeb au-dessus du bloc widget).
     if (!kIsWeb) {
@@ -118,8 +133,12 @@ class AppState extends ChangeNotifier {
         // dans les Flutter récents : équivalent = handler de méthode pour le
         // push natif « widgetLaunch ».
         _widgetChannel.setMethodCallHandler(_onWidgetLaunch);
-        final cold =
-            await _widgetChannel.invokeMethod<String>("getLaunchUri");
+        // C1.6 : le canal d'widget est optionnel — son absence ne doit pas
+        // faire crasher le démarrage (URI de lancement perdue, pas l'app).
+        String? cold;
+        try {
+          cold = await _widgetChannel.invokeMethod<String>("getLaunchUri");
+        } catch (_) {}
         await _applyWidgetUri(cold == null ? null : Uri.parse(cold));
       } else {
         try {
@@ -131,13 +150,51 @@ class AppState extends ChangeNotifier {
         _widgetClickSub = WidgetService.clicks.listen(_applyWidgetUri);
       }
     }
-    ready = true;
     notifyListeners();
+  }
+
+  /// C1.6 : partie réseau du démarrage — fond, non fatale (erreurs
+  /// loguées, jamais de crash).
+  Future<void> _initNetwork() async {
+    // B1 (D-1, prod4) : le profil D'ABORD (required), puis onAccountSwitch
+    // (purge éventuelle du compte précédent), PUIS le sync — un échec de
+    // reloadProfile avant le sync conduit à l'état déconnecté, jamais à un
+    // sync avec les données du compte précédent.
+    try {
+      await reloadProfile(required: true);
+    } catch (e) {
+      debugPrint("tapitask: background init failed: $e");
+      if (api.accessToken != null || api.refreshTokenValue != null) {
+        api.accessToken = null;
+        api.refreshTokenValue = null;
+        await api.persist();
+      }
+      handleSessionExpired();
+      return;
+    }
+    try {
+      await onAccountSwitch();
+      await sync.init();
+      await _refreshWidget();
+      if (featureAlerts && settings["notify_app"] != false) {
+        await AlertService.ensureInitialized();
+        final due = await db.dueItems();
+        await AlertService.notifyDueToday(due);
+      }
+    } catch (e) {
+      debugPrint("tapitask: background init failed: $e");
+    }
   }
 
   /// Seam test : _applyWidgetUri est private (scopée à ce library).
   @visibleForTesting
   Future<void> applyWidgetUriForTesting(Uri? uri) => _applyWidgetUri(uri);
+
+  /// Seam test : _initNetwork est private (scopée à ce library) — le test
+  /// B1 (prod4) pilote l'ordre reloadProfile → onAccountSwitch → sync.init
+  /// et l'échec de reloadProfile (état déconnecté, pas de sync).
+  @visibleForTesting
+  Future<void> initNetworkForTesting() => _initNetwork();
 
   /// Push natif « widgetLaunch » (relance depuis le widget, app déjà ouverte).
   Future<void> _onWidgetLaunch(MethodCall call) async {
@@ -152,6 +209,11 @@ class AppState extends ChangeNotifier {
   /// synchronisé au prochain login (dirty outbox).
   Future<void> _applyWidgetUri(Uri? uri) async {
     if (uri == null || uri.scheme != "tapitask") {
+      return;
+    }
+    if (uri.host == "task") {
+      final id = uri.queryParameters["item"];
+      if (id != null) await openTaskFromShortcut(id);
       return;
     }
     if (uri.path != "quickadd" && uri.host != "quickadd") {
@@ -172,20 +234,43 @@ class AppState extends ChangeNotifier {
     });
   }
 
+  Future<void> openTaskFromShortcut(String id) async {
+    final task = await db.getItem(id);
+    if (task == null) return;
+    final list = await db.getList(task.listId);
+    if (list == null || list.deleted) return;
+    requestedTask = task;
+    notifyListeners();
+  }
+
   /// (Re)load the user profile: admin flag + per-user feature settings.
   /// Called at startup and after every login.
-  Future<void> reloadProfile() async {
+  ///
+  /// 1.4 (prod3) : [required] = l'échec est FATAL pour l'appelant —
+  /// rethrow au lieu d'être avalé. Au login, un profil non chargé laisse
+  /// `email` sur le compte PRÉCÉDENT → onAccountSwitch() ne purgerait pas
+  /// → données du compte A poussées dans le sync du compte B.
+  Future<void> reloadProfile({bool required = false}) async {
     if (api.isConfigured && api.accessToken != null) {
       try {
         final me = await api.get("/auth/me");
         isAdmin = me["is_admin"] == true;
+        email = me["email"] as String?;
+        pendingEmail = me["pending_email"] as String?;
+        totp = me["totp"] == true;
         final remote = me["settings"];
         if (remote is Map<String, dynamic>) {
           settings = {...settings, ...remote};
         }
         S.setLocale(settings["lang"] as String?);
         await _cacheSettings();
-      } catch (_) {}
+      } catch (e) {
+        if (required) rethrow;
+        debugPrint("tapitask: reloadProfile failed: $e");
+      }
+    } else if (required) {
+      throw StateError(
+          "session non prête (serveur non configuré ou token absent)");
     }
     // Apply the synced parameters (polling delay).
     final poll = settings["poll_interval"];
@@ -195,10 +280,40 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 1.4 (prod3) : session définitivement expirée (refresh 401, branché par
+  /// [init] sur [ApiClient.onSessionExpired]) — retour à l'état déconnecté :
+  /// profil effacé + WebSocket fermé.
+  void handleSessionExpired() {
+    email = null;
+    pendingEmail = null;
+    isAdmin = false;
+    totp = false;
+    sync.stopRealtime();
+    notifyListeners();
+  }
+
   /// Called after a successful login: refresh UI, widgets and badge.
   Future<void> refreshAfterLogin() async {
     await _refreshWidget();
     notifyListeners();
+  }
+
+  /// C2.8 : compte différent du dernier → les tables locales
+  /// (LocalLists/LocalItems) sont vidées et last_sync réinitialisé AVANT le
+  /// premier fullSync du nouveau compte (sinon : mélangement de données +
+  /// pull incrémental qui rate l'historique).
+  static const _accountEmailPref = "account_email";
+
+  Future<void> onAccountSwitch() async {
+    final emailNow = email;
+    if (emailNow == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    final previous = prefs.getString(_accountEmailPref);
+    if (previous != null && previous != emailNow) {
+      await db.wipeLocalData();
+      await prefs.remove("last_sync");
+    }
+    await prefs.setString(_accountEmailPref, emailNow);
   }
 
   /// Items checked from the home-screen widget: apply them to the local DB
@@ -210,17 +325,26 @@ class AppState extends ChangeNotifier {
       final ids = await WidgetService.pendingToggles();
       if (ids.isEmpty) return;
       final now = DateTime.now().toUtc();
+      final applied = <String>[];
       for (final id in ids) {
         try {
-          await db.setDone(id, true, now);
-        } catch (_) {}
+          final completedAt = await WidgetService.pendingCompletionTime(id);
+          await db.setDone(id, true, now, completedAt: Value(completedAt ?? now));
+          applied.add(id);
+        } catch (e) {
+          // L'id reste en attente (pas de clear) : rejoué au prochain resume.
+          debugPrint("applyWidgetToggles: setDone failed for $id: $e");
+        }
       }
+      if (applied.isEmpty) return;
       notifyListeners();
-      await WidgetService.clearToggles();
+      await WidgetService.clearToggles(applied);
       if (api.isConfigured && api.accessToken != null) {
         sync.syncSoon();
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("applyWidgetToggles: $e");
+    }
   }
 
   Future<String> createList(String title, {bool localOnly = false}) async {
@@ -254,9 +378,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     if (api.isConfigured && api.accessToken != null) {
       sync.syncSoon();
-      await _refreshWidget();
-      notifyListeners();
     }
+    // 2.2 (prod3) : le widget suit le renommage en LOCAL — avant le fix,
+    // _refreshWidget était DANS le if : hors-ligne, une liste épinglée
+    // renommée ne mettait pas le widget à jour.
+    await _refreshWidget();
+    notifyListeners();
   }
 
   Future<void> setListColor(String id, String? color) async {
@@ -301,9 +428,9 @@ class AppState extends ChangeNotifier {
 
   /// Localized due-date badge for compact surfaces (Windows flyout, Android
   /// widget), shown only if the user enabled it (settings["compact_due"]).
-  String? dueSuffix(dynamic item) {
+  String? dueSuffix(LocalItem item) {
     if (!compactDueDates) return null;
-    final due = item.dueDate;
+    final due = item.localDue;
     if (due == null) return null;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -324,7 +451,9 @@ class AppState extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       defaultListId = prefs.getString(_defaultListPref);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("tapitask: _loadDefaultList failed: $e");
+    }
   }
 
   /// [id] null = aucune liste par défaut.
@@ -338,7 +467,9 @@ class AppState extends ChangeNotifier {
       } else {
         await prefs.setString(_defaultListPref, id);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("tapitask: setDefaultList persist failed: $e");
+    }
   }
 
   /// Liste cible d'un nouvel ajout parmi [lists] : la liste par défaut si
@@ -369,9 +500,10 @@ class AppState extends ChangeNotifier {
 
   Future<void> saveSettings() async {
     S.setLocale(settings["lang"] as String?);
-    try {
-      await api.patch("/auth/me", {"settings": settings});
-    } catch (_) {}
+    // 1.3 (prod3) : d'abord local (cache + notification + widget), puis le
+    // PATCH serveur en fond — hors-ligne, plus de gel de 15 s et le
+    // réglage n'est pas perdu ; l'échec réseau est silencieux (le réglage
+    // est déjà local, il partira au prochain sync).
     await _cacheSettings();
     notifyListeners();
     // W1 : les surfaces compactes (widget, flyout) suivent IMMÉDIATEMENT
@@ -379,6 +511,8 @@ class AppState extends ChangeNotifier {
     // mutations d'items (bug W0 : le toggle hide_done n'avait aucun effet).
     await _refreshWidget();
     onSettingsChanged?.call();
+    unawaited(api.patch("/auth/me", {"settings": settings})
+        .catchError((Object _) => <String, dynamic>{}));
   }
 
   static const _cachedSettingsPref = "cached_settings";
@@ -387,7 +521,9 @@ class AppState extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_cachedSettingsPref, jsonEncode(settings));
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("tapitask: _cacheSettings failed: $e");
+    }
   }
 
   Future<void> _loadCachedSettings() async {
@@ -401,7 +537,9 @@ class AppState extends ChangeNotifier {
         }
         S.setLocale(settings["lang"] as String?);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("tapitask: _loadCachedSettings failed: $e");
+    }
   }
 
   void pushUndo(void Function() undo) {
@@ -418,14 +556,52 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setItemDetails(String id,
-      {String? notes, DateTime? dueDate, bool clearDue = false}) async {
+      {String? notes, DateTime? dueDate, String? dueDay, bool clearDue = false}) async {
     await db.setItemDetails(id, DateTime.now().toUtc(),
-        notes: notes, dueDate: dueDate, clearDue: clearDue);
+        notes: notes, dueDate: dueDate, dueDay: dueDay, clearDue: clearDue);
     notifyListeners();
     if (api.isConfigured && api.accessToken != null) {
       sync.syncSoon();
     }
     await _refreshWidget();
+  }
+
+  Future<int> importGoogleTasks(String listId, String sourceId, List<GoogleTask> tasks) async {
+    final count = await db.transaction(() async {
+      final list = await db.getList(listId);
+      if (list == null || list.deleted || list.role == "viewer") {
+        throw StateError("Tapitask list is unavailable for import");
+      }
+      String idFor(String id) => const Uuid().v5(Namespace.url.value,
+          jsonEncode(["tapitask/google-tasks", listId, sourceId, id]));
+      final parents = {for (final task in tasks) task.id: task.parent};
+      var position = await db.nextPosition(listId);
+      var imported = 0;
+      final now = DateTime.now().toUtc();
+      for (final task in tasks) {
+        final id = idFor(task.id);
+        final exists = await (db.select(db.localItems)..where((i) => i.id.equals(id)))
+            .getSingleOrNull();
+        if (exists != null) continue;
+        final parent = task.parent;
+        await db.addItem(id, listId, task.title, position++, now,
+            parentId: parent != null && parents.containsKey(parent) && parents[parent] == null
+                ? idFor(parent) : null,
+            dueDate: task.dueDay == null ? null : DateTime.parse(task.dueDay!),
+            dueDay: task.dueDay,
+            notes: task.notes,
+            done: task.done,
+            completedAt: task.completedAt);
+        imported++;
+      }
+      return imported;
+    });
+    if (count > 0) {
+      if (api.isConfigured && api.accessToken != null) sync.syncSoon();
+      notifyListeners();
+      await _refreshWidget();
+    }
+    return count;
   }
 
   /// Duplicate a list (title, color, folder, items).
@@ -450,7 +626,8 @@ class AppState extends ChangeNotifier {
       await db.addItem(_uuid(), newId, item.label, position++, now,
           recurrence: item.recurrence,
           notes: item.notes,
-          dueDate: item.dueDate);
+          dueDate: item.dueDate,
+          dueDay: item.dueDay);
     }
     notifyListeners();
     if (!source.localOnly && api.isConfigured && api.accessToken != null) {
@@ -491,13 +668,14 @@ class AppState extends ChangeNotifier {
   /// Elle s'applique à chaque ligne et désactive les mots-clés de date,
   /// pour ne pas retirer « lundi »… d'un libellé qui n'en est pas un.
   Future<void> addQuickItems(String listId, String text,
-      {String? parentId, String recurrence = "none", DateTime? dueDate}) async {
+      {String? parentId, String recurrence = "none", DateTime? dueDate,
+      String? dueDay}) async {
     final lists = await db.visibleLists();
     for (final raw in text.split("\n")) {
       final line = raw.trim();
       if (line.isEmpty) continue;
       await _addParsedLine(listId, line, lists,
-          parentId: parentId, recurrence: recurrence, dueDate: dueDate);
+          parentId: parentId, recurrence: recurrence, dueDate: dueDate, dueDay: dueDay);
     }
     // offline-first: items go through the outbox on the next sync,
     // never through a direct POST (it created server-side duplicates).
@@ -513,11 +691,12 @@ class AppState extends ChangeNotifier {
   /// de la semaine ; "aujourd'hui" / "demain" / "après-demain" = built-ins.
   DateTime? _resolveDueValue(String value) {
     final now = DateTime.now();
+    DateTime day(int delta) => DateTime(now.year, now.month, now.day + delta);
     final v = value.trim().toLowerCase();
     final plus = RegExp(r"^(?:\+|j\+|j)(\d+)$").firstMatch(v);
     if (plus != null) {
       final n = int.parse(plus.group(1)!);
-      return n == 0 ? now : now.add(Duration(days: n));
+      return day(n);
     }
     const weekdays = {
       "lundi": 1, "mardi": 2, "mercredi": 3, "jeudi": 4,
@@ -526,20 +705,21 @@ class AppState extends ChangeNotifier {
     if (weekdays.containsKey(v)) {
       var delta = (weekdays[v]! - now.weekday + 7) % 7;
       if (delta == 0) delta = 7;
-      return now.add(Duration(days: delta));
+      return day(delta);
     }
-    if (v == "aujourd'hui" || v == "aujourdhui" || v == "today") return now;
+    if (v == "aujourd'hui" || v == "aujourdhui" || v == "today") return day(0);
     if (v == "demain" || v == "tomorrow") {
-      return now.add(const Duration(days: 1));
+      return day(1);
     }
     if (v == "après-demain" || v == "apres-demain") {
-      return now.add(const Duration(days: 2));
+      return day(2);
     }
     return null;
   }
 
   Future<void> _addParsedLine(String listId, String line, List<dynamic> lists,
-      {String? parentId, String recurrence = "none", DateTime? dueDate}) async {
+      {String? parentId, String recurrence = "none", DateTime? dueDate,
+      String? dueDay}) async {
     var label = line;
     final explicitDue = dueDate != null;
     String? extraListId;
@@ -584,16 +764,16 @@ class AppState extends ChangeNotifier {
         if (idx >= 0) {
           final now = DateTime.now();
           if (word == "aujourd'hui" || word == "aujourdhui") {
-            dueDate = now;
+            dueDate = DateTime(now.year, now.month, now.day);
           } else if (word == "demain") {
-            dueDate = now.add(const Duration(days: 1));
+            dueDate = DateTime(now.year, now.month, now.day + 1);
           } else if (word == "après-demain" || word == "apres-demain") {
-            dueDate = now.add(const Duration(days: 2));
+            dueDate = DateTime(now.year, now.month, now.day + 2);
           } else {
             final target = dateWords[word]!;
             var delta = (target - now.weekday + 7) % 7;
             if (delta == 0) delta = 7;
-            dueDate = now.add(Duration(days: delta));
+            dueDate = DateTime(now.year, now.month, now.day + delta);
           }
           label = (label.substring(0, idx) + label.substring(idx + word.length))
               .trim();
@@ -616,21 +796,32 @@ class AppState extends ChangeNotifier {
       }
     }
 
+    // C1.1a (A1) : plus de libellé après les mots-clés → pas d'item (ni
+    // local, ni outbox) ; le reste de la saisie est ignoré avec elle.
+    if (label.trim().isEmpty) return;
+
     final targets = {listId, if (extraListId != null) extraListId};
+    if (!explicitDue && dueDate != null) dueDay = calendarDay(dueDate);
     final now = DateTime.now().toUtc();
     for (final target in targets) {
       final position = await db.nextPosition(target);
       await db.addItem(_uuid(), target, label, position, now,
           parentId: parentId,
           recurrence: recurrence,
-          dueDate: dueDate);
+          dueDate: dueDate, dueDay: dueDay);
     }
   }
 
   /// Toggle an item. If it is recurring, the server spawns the next
   /// occurrence on sync; locally we optimistically keep it simple.
   Future<void> toggleItem(String id, bool done) async {
-    await db.setDone(id, done, DateTime.now().toUtc());
+    final previous = await db.transaction(() async {
+      final item = await db.getItem(id);
+      if (item == null || item.done == done) return null;
+      await db.setDone(id, done, DateTime.now().toUtc());
+      return item;
+    });
+    if (previous == null) return;
     notifyListeners();
     if (api.isConfigured && api.accessToken != null) {
       sync.syncSoon();
@@ -639,7 +830,8 @@ class AppState extends ChangeNotifier {
     // Undoable: an accidental check (widget, flyout, inline home row) is
     // restorable via Ctrl+Z.
     pushUndo(() async {
-      await db.setDone(id, !done, DateTime.now().toUtc());
+      await db.setDone(id, previous.done, DateTime.now().toUtc(),
+          completedAt: Value(previous.completedAt));
       notifyListeners();
       if (api.isConfigured && api.accessToken != null) {
         sync.syncSoon();
@@ -669,8 +861,17 @@ class AppState extends ChangeNotifier {
     return restore;
   }
 
-  Future<void> reorderItem(String id, int position) async {
-    await db.reorder(id, position, DateTime.now().toUtc());
+  Future<void> reorderOpenItems(List<LocalItem> items) async {
+    final slots = items.map((item) => item.position).toList()..sort();
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      for (var i = 0; i < items.length; i++) {
+        if (i > 0) slots[i] = max(slots[i], slots[i - 1] + 1);
+        if (items[i].position != slots[i]) {
+          await db.reorder(items[i].id, slots[i], now);
+        }
+      }
+    });
     notifyListeners();
     if (api.isConfigured && api.accessToken != null) {
       sync.syncSoon();
@@ -683,7 +884,9 @@ class AppState extends ChangeNotifier {
     if (api.isConfigured && api.accessToken != null) {
       try {
         await api.delete("/lists/$listId/done-items");
-      } catch (_) {}
+      } catch (e) {
+        debugPrint("tapitask: purgeDone remote delete failed: $e");
+      }
       sync.syncSoon();
     }
     await _refreshWidget();
@@ -693,7 +896,9 @@ class AppState extends ChangeNotifier {
     try {
       final pinned = await db.pinnedLists();
       await WidgetService.update(this, db, pinned);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("tapitask: widget refresh failed: $e");
+    }
   }
 
   String _uuid() {

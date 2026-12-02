@@ -86,7 +86,9 @@ class FlyoutBridge {
     }
     try {
       await _ch.invokeMethod("updateFlyoutData", {"data": buf.toString()});
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("tapitask: flyout data push failed: $e");
+    }
   }
 
   /// W3 : les items du volet selon le réglage hide_done (volet/widget) :
@@ -137,6 +139,10 @@ class FlyoutBridge {
         break;
       case "openApp":
         onOpenApp?.call();
+        break;
+      case "openTask":
+        onOpenApp?.call();
+        await state.openTaskFromShortcut(a);
         break;
       case "close":
         break;

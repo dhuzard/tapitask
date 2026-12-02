@@ -13,12 +13,21 @@ Règles (arbitrées le 02/11, portées de cardinal) :
 
 Fonction pure check_messages(log) -> list[erreurs] ; exit 1 si erreurs.
 """
+
 import re
 import sys
 
 TYPES = (
-    "feat", "fix", "docs", "refactor", "test",
-    "chore", "perf", "style", "build", "ci",
+    "feat",
+    "fix",
+    "docs",
+    "refactor",
+    "test",
+    "chore",
+    "perf",
+    "style",
+    "build",
+    "ci",
 )
 CONVENTIONAL = re.compile(rf"^({'|'.join(TYPES)})(\([^)]+\))?!?: .+")
 
@@ -34,7 +43,7 @@ AI_PATTERNS = (
     "co-authored-by: opencode",
     "co-authored-by: hermes",
     "co-authored-by: qwen",
-    "\U0001F916",  # 🤖
+    "\U0001f916",  # 🤖
 )
 
 
@@ -64,9 +73,6 @@ def check_messages(log: str) -> list:
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("-",):
-        # "-" = stdin ; un chemin de fichier est accepté aussi
-        pass
     if len(sys.argv) >= 2 and sys.argv[1] != "-":
         log = open(sys.argv[1]).read()
     else:

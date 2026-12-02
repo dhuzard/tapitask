@@ -68,6 +68,8 @@ class FlyoutWindow {
   void DrawIconButton(const DRAWITEMSTRUCT* dis, const wchar_t* glyph,
                       COLORREF glyph_color);
   void DrawChip(const DRAWITEMSTRUCT* dis, const ListInfo& list, bool active);
+  void DrawListItem(const DRAWITEMSTRUCT* dis);
+  RECT CheckboxRectFor(const RECT& item_rect) const;
   void DoQuickAdd();
   void SendEvent(const std::string& action, const std::string& a = "",
                  const std::string& b = "");
@@ -94,6 +96,13 @@ class FlyoutWindow {
   WNDPROC default_list_proc_ = nullptr;
   WNDPROC default_btn_proc_ = nullptr;
   int chips_rows_ = 1;
+  // C2.5 : les chips ne sont recréées que si la largeur (ou les listes)
+  // ont réellement changé — pas à chaque pixel de WM_SIZE.
+  int last_chip_width_ = -1;
+  size_t last_chip_sig_ = 0;
+  // B (2026-11-27c) : dernière liste active dessinée — invalide les chips
+  // sans les reconstruire quand seul l'actif change (tap sur un chip).
+  std::string last_chip_active_;
 
   std::vector<ListInfo> lists_;
   std::vector<ItemInfo> items_;

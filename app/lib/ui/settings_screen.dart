@@ -1,7 +1,16 @@
+import "package:flutter/foundation.dart" show defaultTargetPlatform, TargetPlatform;
+import "package:http/http.dart" as http;
 import "package:material_ui/material_ui.dart";
 
+import "../data/android_updater.dart";
+import "../data/api_client.dart";
+import "../data/app_version.dart";
+import "../data/update_service.dart";
+import "../data/windows_updater.dart";
+import "../platform/file_service.dart";
 import "../state/app_state.dart";
 import "../l10n/s.dart";
+import "update_dialog.dart";
 
 /// Réglages : chaque utilisateur active uniquement ce qu'il veut.
 /// Design compact : sections plates, une ligne par réglage, aides en info-bulle.
@@ -31,6 +40,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _toggle(String key, bool value) async {
     widget.state.settings[key] = value;
     await widget.state.saveSettings();
+  }
+
+  /// S2 (prod4) : « Se déconnecter » — logout volontaire : endpoint serveur
+  /// (révocation du refresh token, best effort) puis purge locale (tokens
+  /// null + persist) + état déconnecté (profil effacé, WS fermé) + retour
+  /// LoginScreen. C'est une déconnexion volontaire : pas de
+  /// onSessionExpired (c'est pour l'expiration définitive).
+  bool _loggingOut = false;
+
+  Future<void> _logout() async {
+    if (_loggingOut) return; // S3 (prod4) : pas de double logout
+    _loggingOut = true;
+    final s = widget.state;
+    try {
+      await s.api.logout();
+      s.api.accessToken = null;
+      s.api.refreshTokenValue = null;
+      await s.api.persist();
+      s.handleSessionExpired();
+      if (mounted) {
+        Navigator.pushNamedAndRemoveUntil(context, "/login", (route) => false);
+      }
+    } finally {
+      _loggingOut = false;
+    }
   }
 
   // ---- petits composants compacts (pas de cartes, pas de bordures) ----
@@ -75,24 +109,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       );
 
-  Widget _tapRow(String title, String value, VoidCallback onTap) => SizedBox(
-        height: 44,
+  Widget _tapRow(String title, String value, VoidCallback? onTap,
+          {String? subtitle, Widget? trailing}) =>
+      SizedBox(
+        height: subtitle == null ? 44 : 56,
         child: InkWell(
           onTap: onTap,
           child: Row(
             children: [
               Expanded(
-                  child: Text(title,
+                  child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
                       style: const TextStyle(fontSize: 14.5),
-                      maxLines: 1, overflow: TextOverflow.ellipsis)),
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  if (subtitle != null)
+                    Text(subtitle,
+                        style: const TextStyle(fontSize: 12),
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                ],
+              )),
               Text(value,
                   style: TextStyle(
                       fontSize: 13,
                       color: Theme.of(context).colorScheme.outline)),
               const SizedBox(width: 2),
-              Icon(Icons.chevron_right,
-                  size: 18,
-                  color: Theme.of(context).colorScheme.outline),
+              if (trailing != null)
+                trailing
+              else
+                Icon(Icons.chevron_right,
+                    size: 18,
+                    color: Theme.of(context).colorScheme.outline),
             ],
           ),
         ),
@@ -165,7 +214,86 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await widget.state.saveSettings();
   }
 
+  // ---- Mises à jour (spec §B) ----
+
+  // C1.5 : la row est désactivée pendant le check. L'état du téléchargement
+  // est détenu par UpdateDialog lui-même (1.2 prod3 — source unique).
+  bool _checkingUpdates = false;
+
+  Future<void> _showUpdates() async {
+    final s = widget.state;
+    if (_checkingUpdates) return;
+    setState(() => _checkingUpdates = true);
+    final client = http.Client();
+    UpdateInfo info;
+    try {
+      info = await checkForUpdates(client: client, api: s.api);
+    } finally {
+      client.close();
+    }
+    if (!mounted) return;
+    setState(() => _checkingUpdates = false);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => UpdateDialog(
+        info: info,
+        // Le bouton n'existe que si une MAJ client est dispo.
+        onUpdate: info.clientAvailable
+            ? () async {
+                switch (defaultTargetPlatform) {
+                  case TargetPlatform.windows:
+                    await runSelfUpdate(info);
+                  case TargetPlatform.android:
+                    await installApk(info);
+                  default:
+                    break;
+                }
+              }
+            : null,
+      ),
+    );
+  }
+
+  // ---- Exporter / Importer (spec 2026-11-25, D-7) ----
+  // Site minimal choisi pour l'export/import GLOBAL : les réglages (le
+  // spec laissait le choix réglages/home — ici pas d'écran home dédié,
+  // les réglages sont le seul écran global stable).
+
+  Future<void> _exportAll(String fmt) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final saved = await runExport(
+          widget.state.api, "/export.$fmt?scope=all", "tapitask-all.$fmt");
+      if (saved) {
+        messenger.showSnackBar(SnackBar(content: Text(S.exportedOk)));
+      }
+    } catch (_) {
+      messenger.showSnackBar(SnackBar(content: Text(S.exportFailed)));
+    }
+  }
+
+  Future<void> _importFile() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final count = await runImport(widget.state.api);
+      if (count != null) {
+        messenger.showSnackBar(SnackBar(content: Text(S.importedOk)));
+      }
+    } catch (_) {
+      messenger.showSnackBar(SnackBar(content: Text(S.importFailed)));
+    }
+  }
+
   // ---- dialogues ----
+
+  /// Changement d'email (spec 2026-11-22 §6) : collage du code de
+  /// confirmation si un changement est en attente, sinon nouvelle demande
+  /// (nouvel email + mot de passe + code 2FA si activée).
+  Future<void> _showEmailDialog() => showDialog<void>(
+        context: context,
+        builder: (context) =>
+            _EmailDialog(state: widget.state, pending: widget.state.pendingEmail != null),
+      );
 
   /// Aides des réglages : tapable sur Android (Tooltip seul = long-press).
   Future<void> _showInfo(String title, String text) => showDialog<void>(
@@ -309,7 +437,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     (v) => _toggle("visible_actions", v),
                     info: S.visibleActionsHelp),
                 _divider(),
-                _switchRow(S.hideDoneApp, flag("hide_done_app", dflt: true),
+                _switchRow(S.hideDoneApp, flag("hide_done_app", dflt: false),
                     (v) => _toggle("hide_done_app", v),
                     info: S.hideDoneAppHelp),
               ],
@@ -398,11 +526,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _pickInterval),
           ),
 
+          // ---- Mises à jour ----
+          _header(S.updates),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: _tapRow(
+                S.updates, appVersion,
+                // C1.5 : row désactivée + spinner pendant le check.
+                _checkingUpdates ? null : _showUpdates,
+                trailing: _checkingUpdates
+                    ? const SizedBox(
+                        width: 16, height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : null),
+          ),
+
+          // ---- Exporter / Importer (spec 2026-11-25, D-7) ----
+          _header(S.importExport),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Column(
+              children: [
+                _tapRow(S.exportAllJson, "", () => _exportAll("json")),
+                _divider(),
+                _tapRow(S.exportAllCsv, "", () => _exportAll("csv")),
+                _divider(),
+                _tapRow(S.importFile, "", _importFile,
+                    subtitle: S.importFileHint),
+              ],
+            ),
+          ),
+
           // ---- Compte ----
           _header(S.account),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: s.api.accessToken == null
+            // C1.7 : « connecté » exige un token NON VIDE ("" persisté par
+            // l'ancienne version n'est pas une session).
+            child: (s.api.accessToken == null || s.api.accessToken!.isEmpty)
                 ? SizedBox(
                     height: 44,
                     child: ElevatedButton.icon(
@@ -412,10 +573,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       label: Text(S.login),
                     ),
                   )
-                : _tapRow(
-                    S.accountAndServer,
-                    s.api.baseUrl.isEmpty ? S.notConfigured : s.api.baseUrl,
-                    () => Navigator.pushNamed(context, "/login")),
+                : Column(
+                    children: [
+                      _tapRow(S.email, s.email ?? '…', _showEmailDialog,
+                          subtitle: s.pendingEmail != null
+                              ? S.emailChangePending
+                              : null),
+                      _divider(),
+                      _tapRow(
+                          S.accountAndServer,
+                          s.api.baseUrl.isEmpty
+                              ? S.notConfigured
+                              : s.api.baseUrl,
+                          () => Navigator.pushNamed(context, "/login")),
+                      _divider(),
+                      // S2 (prod4) : « Se déconnecter » — libellé FR en dur
+                      // (pas de clé l10n existante ; D-9 : pas de création
+                      // de clé).
+                      SizedBox(
+                        height: 44,
+                        child: TextButton.icon(
+                          onPressed: _loggingOut ? null : _logout,
+                          icon: const Icon(Icons.logout, size: 18),
+                          label: const Text("Se déconnecter"),
+                        ),
+                      ),
+                    ],
+                  ),
           ),
           const SizedBox(height: 48),
         ],
@@ -447,5 +631,138 @@ class _SettingsScreenState extends State<SettingsScreen> {
       default:
         return S.every30sShort;
     }
+  }
+}
+
+/// Dialogue changement d'email (spec 2026-11-22 §6) : [pending] = un
+/// changement est en attente -> seul le collage du code reste à faire.
+/// Erreurs affichées dans le dialogue (404 code invalide ; 401/409/503).
+class _EmailDialog extends StatefulWidget {
+  final AppState state;
+  final bool pending;
+  const _EmailDialog({required this.state, required this.pending});
+
+  @override
+  State<_EmailDialog> createState() => _EmailDialogState();
+}
+
+class _EmailDialogState extends State<_EmailDialog> {
+  final _email = TextEditingController();
+  final _password = TextEditingController();
+  final _totp = TextEditingController();
+  final _code = TextEditingController();
+  String? _error;
+  // 3.2 (prod3) : action en cours — bouton désactivé, pas de relance
+  // pendant le timeout réseau.
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _email.dispose();
+    _password.dispose();
+    _totp.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    if (widget.pending) {
+      final code = _code.text.trim();
+      if (code.isEmpty) return;
+      _busy = true;
+      try {
+        await widget.state.api.verifyEmail(code);
+        await widget.state.reloadProfile();
+        if (mounted) Navigator.pop(context);
+      } on ApiException catch (e) {
+        _error = e.status == 404 ? S.invalidCode : S.loginFailed(e);
+      } catch (e) {
+        // 3.2 (prod3) : hors-ligne / timeout — message visible au lieu
+        // d'une exception non gérée.
+        _error = S.loginFailed(e);
+      } finally {
+        _busy = false;
+      }
+    } else {
+      final email = _email.text.trim();
+      final code = _totp.text.trim();
+      if (email.isEmpty || _password.text.isEmpty) return;
+      _busy = true;
+      try {
+        await widget.state.api.changeEmail(
+            email, _password.text,
+            totpCode: code.isEmpty ? null : code);
+        await widget.state.reloadProfile();
+        if (mounted) Navigator.pop(context);
+      } on ApiException catch (e) {
+        _error = switch (e.status) {
+          401 => S.passwordOrTotpInvalid,
+          409 => S.emailAlreadyUsed,
+          503 => S.emailVerifyUnavailable,
+          _ => S.loginFailed(e),
+        };
+      } catch (e) {
+        _error = S.loginFailed(e);
+      } finally {
+        _busy = false;
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.pending ? S.emailChangePending : S.changeEmail),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (widget.pending)
+            TextField(
+              controller: _code,
+              autofocus: true,
+              decoration: InputDecoration(labelText: S.codeFromEmail),
+            )
+          else ...[
+            TextField(
+              controller: _email,
+              autofocus: true,
+              keyboardType: TextInputType.emailAddress,
+              decoration: InputDecoration(labelText: S.newEmail),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _password,
+              obscureText: true,
+              decoration: InputDecoration(labelText: S.currentPassword),
+            ),
+            if (widget.state.totp) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _totp,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(labelText: S.totpCode),
+              ),
+            ],
+          ],
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(_error!,
+                  style: TextStyle(
+                      fontSize: 13,
+                      color: Theme.of(context).colorScheme.error)),
+            ),
+        ],
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context), child: Text(S.cancel)),
+        FilledButton(
+            onPressed: _busy ? null : _submit, child: Text(S.ok)),
+      ],
+    );
   }
 }
