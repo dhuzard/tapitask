@@ -80,4 +80,10 @@ python mcp_server.py
 définis, le fichier l'emporte. Sous-commandes de `mcp_setup.py` : `setup`, `rotate`, `revoke`
 (`--help` pour les options non interactives : `--list`, `--access`, `--name`, `--key-file`).
 
-Outils : `list_lists`, `get_list`, `add_items`, `check_item`.
+Outils : `list_lists`, `get_list`, `get_list_stats`, `add_items`, `check_item`,
+`update_item`. `get_list_stats` compte les items actifs, terminés et restants
+depuis la liste complète renvoyée par l'API. Les arguments inconnus et les
+identifiants invalides sont refusés avant tout appel réseau.
+
+`CHECKLISTS_TIMEOUT` règle le délai des appels HTTP du serveur stdio en secondes
+(30 par défaut).

@@ -18,6 +18,7 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime
 
 URL = os.environ.get("CHECKLISTS_URL", "http://localhost:8000")
 TIMEOUT = float(os.environ.get("CHECKLISTS_TIMEOUT", "30"))
@@ -69,7 +70,7 @@ def _api(method: str, path: str, body: dict | None = None) -> str:
         method=method,
     )
     # timeout : un API muet ne doit pas bloquer l'agent indéfiniment (C2.11).
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         return resp.read().decode()
 
 
@@ -88,6 +89,15 @@ TOOLS = [
                 "list_id": {"type": "string"},
                 "unchecked_only": {"type": "boolean", "default": False},
             },
+            "required": ["list_id"],
+        },
+    },
+    {
+        "name": "get_list_stats",
+        "description": "Count active, completed and outstanding items in a list.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"list_id": {"type": "string", "format": "uuid"}},
             "required": ["list_id"],
         },
     },
@@ -143,6 +153,58 @@ TOOLS = [
 # update_item whitelist: `done`, position, parent and assignee are never
 # forwarded, so completion stays on check_item.
 UPDATE_FIELDS = ("label", "notes", "due_date", "recurrence")
+TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+for schema in TOOL_SCHEMAS.values():
+    schema["additionalProperties"] = False
+
+
+class ToolResultError(Exception):
+    """A tool ran, but the upstream API response was unusable."""
+
+
+def _validate(name: str, args: dict) -> dict:
+    """Validate MCP arguments before they reach URL paths or the API."""
+    schema = TOOL_SCHEMAS[name]
+    if not isinstance(args, dict):
+        raise ValueError("Invalid params: arguments must be an object")
+    extra = set(args) - schema["properties"].keys()
+    if extra:
+        raise ValueError(f"Invalid params: unsupported arguments: {', '.join(sorted(extra))}")
+    missing = set(schema.get("required", ())) - args.keys()
+    if missing:
+        raise ValueError(f"Invalid params: missing {', '.join(sorted(missing))}")
+    args = args.copy()
+    for field in ("list_id", "item_id"):
+        if field in args:
+            args[field] = _uuid_arg(args, field)
+    for field in ("done", "unchecked_only"):
+        if field in args and type(args[field]) is not bool:
+            raise ValueError(f"Invalid params: '{field}' must be a boolean")
+    if "text" in args and (
+        not isinstance(args["text"], str) or not 1 <= len(args["text"]) <= 50_000
+    ):
+        raise ValueError("Invalid params: 'text' must be 1 to 50000 characters")
+    if "label" in args and (
+        not isinstance(args["label"], str) or not 1 <= len(args["label"]) <= 2000
+    ):
+        raise ValueError("Invalid params: 'label' must be 1 to 2000 characters")
+    if "notes" in args and args["notes"] is not None and not isinstance(args["notes"], str):
+        raise ValueError("Invalid params: 'notes' must be a string")
+    if "recurrence" in args and args["recurrence"] not in (
+        "none", "daily", "weekly", "monthly"
+    ):
+        raise ValueError("Invalid params: invalid recurrence")
+    if "due_date" in args:
+        value = args["due_date"]
+        if not isinstance(value, str):
+            raise ValueError("Invalid params: due_date must be an ISO 8601 date-time with offset")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("Invalid params: due_date must be an ISO 8601 date-time with offset") from None
+        if parsed.tzinfo is None:
+            raise ValueError("Invalid params: due_date must be an ISO 8601 date-time with offset")
+    return args
 
 
 def _uuid_arg(args: dict, field: str) -> str:
@@ -159,12 +221,28 @@ def _uuid_arg(args: dict, field: str) -> str:
 
 
 def _handle(name: str, args: dict) -> str:
+    args = _validate(name, args)
     if name == "list_lists":
         return _api("GET", "/lists")
     if name == "get_list":
         flag = "true" if args.get("unchecked_only") else "false"
         list_id = _uuid_arg(args, "list_id")
         return _api("GET", f"/lists/{list_id}/items?unchecked_only={flag}")
+    if name == "get_list_stats":
+        try:
+            items = json.loads(_api("GET", f"/lists/{args['list_id']}/items"))
+        except ValueError:
+            raise ToolResultError("Invalid item response from API") from None
+        if not isinstance(items, list) or any(
+            not isinstance(item, dict) or type(item.get("done")) is not bool
+            for item in items
+        ):
+            raise ToolResultError("Invalid item response from API")
+        completed = sum(item["done"] for item in items)
+        return json.dumps({
+            "list_id": args["list_id"], "total": len(items),
+            "completed": completed, "outstanding": len(items) - completed,
+        })
     if name == "add_items":
         list_id = _uuid_arg(args, "list_id")
         return _api("POST", f"/lists/{list_id}/items/bulk", {"text": args["text"]})
@@ -278,6 +356,8 @@ def handle_line(line: str) -> dict | None:
                 result = _tool_result(
                     f"Cannot reach the Tapitask API at {URL}: {e.reason}", is_error=True
                 )
+            except ToolResultError as e:
+                result = _tool_result(str(e), is_error=True)
         elif is_notification:
             return None  # notifications/initialized, cancelled, ...
         else:
