@@ -2,6 +2,23 @@ name: Android test APK
 
 on:
   workflow_dispatch:
+    inputs:
+      signing:
+        description: 'Signed release (requires existing signing identity) or debug'
+        type: choice
+        options: [signed, debug]
+        default: signed
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-test-apk.yml'
+      - 'app/lib/**'
+      - 'app/test/**'
+      - 'app/assets/**'
+      - 'app/android/**'
+      - 'app/pubspec.yaml'
+      - 'app/pubspec.lock'
+      - 'scripts/android_ci_signing.sh'
   push:
     branches: [main]
     paths:
@@ -12,6 +29,7 @@ on:
       - 'app/android/**'
       - 'app/pubspec.yaml'
       - 'app/pubspec.lock'
+      - 'scripts/android_ci_signing.sh'
 
 permissions:
   contents: read
@@ -22,10 +40,39 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Select build mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          REQUESTED: ${{ inputs.signing || '' }}
+          HAS_KEY: ${{ secrets.TAPITASK_KEYSTORE_B64 != '' }}
+          HAS_PROPS: ${{ secrets.TAPITASK_KEY_PROPERTIES != '' }}
+          HAS_CERT: ${{ vars.TAPITASK_SIGNING_CERT_SHA256 != '' }}
+        run: |
+          set -eu
+          if [[ "$EVENT" == pull_request || "$REQUESTED" == debug ]]; then
+            mode=debug
+          elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Signed builds are restricted to main.'
+            exit 1
+          elif [[ "$HAS_KEY" == true && "$HAS_PROPS" == true && "$HAS_CERT" == true ]]; then
+            mode=signed
+          elif [[ "$EVENT" == push && "$HAS_KEY" == false && "$HAS_PROPS" == false && "$HAS_CERT" == false ]]; then
+            mode=debug
+            echo '::warning::Signing inputs not configured. Building a debug-only test APK.'
+          else
+            echo '::error::Incomplete release signing configuration; refusing to substitute a debug key.'
+            exit 1
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.0'
           channel: stable
+      - name: Install host libraries for Flutter tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-3-dev libx11-dev libxi-dev
       - name: Fetch packages and generate code
         working-directory: app
         run: |
@@ -40,29 +87,43 @@ jobs:
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx5G -XX:MaxMetaspaceSize=1G -XX:+HeapDumpOnOutOfMemoryError/' gradle.properties
           printf '\norg.gradle.workers.max=2\n' >> gradle.properties
           free -h
-      - name: Build test APK
-        working-directory: app
+      - name: Restore existing Android release signing identity
+        if: steps.mode.outputs.mode == 'signed'
         env:
           TAPITASK_KEYSTORE_B64: ${{ secrets.TAPITASK_KEYSTORE_B64 }}
           TAPITASK_KEY_PROPERTIES: ${{ secrets.TAPITASK_KEY_PROPERTIES }}
+          TAPITASK_SIGNING_CERT_SHA256: ${{ vars.TAPITASK_SIGNING_CERT_SHA256 }}
+        run: bash scripts/android_ci_signing.sh restore
+      - name: Build signed test APK
+        if: steps.mode.outputs.mode == 'signed'
+        working-directory: app
+        env:
+          TAPITASK_REQUIRE_RELEASE_SIGNING: 'true'
         run: |
           set -eu
+          flutter build apk --release --target-platform android-arm64
           mkdir -p test-apk
-          if [ -n "$TAPITASK_KEYSTORE_B64" ] && [ -n "$TAPITASK_KEY_PROPERTIES" ]; then
-            umask 077
-            printf '%s' "$TAPITASK_KEYSTORE_B64" | base64 -d > android/app/tapitask-release.jks
-            printf '%s\n' "$TAPITASK_KEY_PROPERTIES" > android/app/key.properties
-            flutter build apk --release --target-platform android-arm64
-            cp build/app/outputs/flutter-apk/app-release.apk test-apk/tapitask-test-release.apk
-          else
-            echo '::warning::Release signing secrets are unavailable. This debug APK cannot upgrade a differently signed installation.'
-            flutter build apk --debug --target-platform android-arm64
-            cp build/app/outputs/flutter-apk/app-debug.apk test-apk/tapitask-test-debug.apk
-          fi
+          cp build/app/outputs/flutter-apk/app-release.apk test-apk/tapitask-test-release.apk
+      - name: Verify test release certificate
+        if: steps.mode.outputs.mode == 'signed'
+        env:
+          TAPITASK_SIGNING_CERT_SHA256: ${{ vars.TAPITASK_SIGNING_CERT_SHA256 }}
+        run: bash scripts/android_ci_signing.sh verify app/test-apk/tapitask-test-release.apk
+      - name: Build debug-only test APK
+        if: steps.mode.outputs.mode == 'debug'
+        working-directory: app
+        run: |
+          set -eu
+          flutter build apk --debug --target-platform android-arm64
+          mkdir -p test-apk
+          cp build/app/outputs/flutter-apk/app-debug.apk test-apk/tapitask-test-debug.apk
       - name: Upload test APK
         uses: actions/upload-artifact@v7
         with:
-          name: tapitask-android-test
+          name: tapitask-android-test-${{ steps.mode.outputs.mode }}
           path: app/test-apk/*.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Remove restored signing files
+        if: always()
+        run: rm -f app/android/app/tapitask-release.jks app/android/app/key.properties

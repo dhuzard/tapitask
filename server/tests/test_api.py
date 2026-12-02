@@ -588,15 +588,13 @@ async def test_hooks_secret_visibility(client):
     settings.ADMIN_EMAIL = ""
     settings.ADMIN_PASSWORD = ""
 
-    # scoped API key (even on its own list): secret hidden
+    # API credentials cannot access the webhook management surface.
     r = await client.post("/api-keys",
                           json={"name": "scoped", "read_only": True, "list_scope": list_id},
                           headers=oh)
     kh = {"Authorization": f"Bearer {r.json()['key']}"}
     r = await client.get(f"/lists/{list_id}/hooks", headers=kh)
-    assert r.status_code == 200
-    entry = [h for h in r.json() if h["id"] == hook_id][0]
-    assert entry["secret"] is None
+    assert r.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -1169,7 +1167,11 @@ async def test_mcp_cross_tenant_isolation(client):
                               json={"name": "scoped", "list_scope": a1}, headers=ha)
         assert r.status_code == 201
         kh = {"Authorization": f"Bearer {r.json()['key']}"}
-        reply = await call(kh, qa, "get_list", {"list_id": v1}, 6)
+        qk = asyncio.Queue()
+        mcp_http._sessions["key-scoped"] = mcp_http._Session(
+            user_id=await user_id("mcpatt@example.com"), queue=qk,
+            api_key_id=r.json()["id"])
+        reply = await call(kh, qk, "get_list", {"list_id": v1}, 6)
         assert "scoped" in error_of(reply)
 
         # --- clé API read-only de A (sans scope) : écriture refusée ---
@@ -1177,7 +1179,11 @@ async def test_mcp_cross_tenant_isolation(client):
                               json={"name": "ro", "read_only": True}, headers=ha)
         assert r.status_code == 201
         kr = {"Authorization": f"Bearer {r.json()['key']}"}
-        reply = await call(kr, qa, "add_items", {"list_id": a1, "text": "nope"}, 7)
+        qr = asyncio.Queue()
+        mcp_http._sessions["key-ro"] = mcp_http._Session(
+            user_id=await user_id("mcpatt@example.com"), queue=qr,
+            api_key_id=r.json()["id"])
+        reply = await call(kr, qr, "add_items", {"list_id": a1, "text": "nope"}, 7)
         assert "Read-only" in error_of(reply)
 
         # --- contrôles positifs ---
@@ -1789,10 +1795,10 @@ async def test_scoped_key_cannot_mint_unscoped_key(client):
     k1h = {"Authorization": f"Bearer {k1}"}
     r = await client.post("/api-keys", json={"name": "wide"}, headers=k1h)
     assert r.status_code == 403, r.text
-    # same scope is still allowed
+    # Even same-scope creation requires an interactive account session.
     r = await client.post("/api-keys", json={"name": "same", "list_scope": l1},
                           headers=k1h)
-    assert r.status_code == 201, r.text
+    assert r.status_code == 403, r.text
 
 
 @pytest.mark.asyncio

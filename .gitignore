@@ -9,3 +9,10 @@ build/
 app/lib/data/database.g.dart
 *.log
 .vscode/
+
+# Android release credentials must never be tracked.
+*.jks
+*.keystore
+key.properties
+.signing-keystore.*
+.signing-properties.*

@@ -149,6 +149,10 @@ async def sync(
 
 
 async def _apply_event(session: AsyncSession, event, principal) -> None:
+    # Sync must enforce the same list-management boundary as REST, including
+    # list.create whose event.id need not match its caller-supplied list_id.
+    if principal.list_scope is not None and event.kind.startswith("list."):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Scoped API key cannot manage lists")
     if event.kind == "list.create":
         await _apply_list_create(session, event, principal)
         return
