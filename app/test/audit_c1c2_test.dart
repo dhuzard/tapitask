@@ -112,6 +112,10 @@ void main() {
     await tester.pumpWidget(MaterialApp(home: LoginScreen(state: state)));
     await tester.pumpAndSettle();
 
+    await tester.scrollUntilVisible(
+        find.text(S.verifyEmail), 200,
+        scrollable: find.descendant(
+            of: find.byType(ListView), matching: find.byType(Scrollable)).first);
     await tester.tap(find.text(S.verifyEmail));
     await tester.pumpAndSettle();
     expect(find.text(S.codeFromEmail), findsOneWidget);
