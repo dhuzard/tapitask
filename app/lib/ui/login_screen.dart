@@ -4,6 +4,7 @@ import "package:material_ui/material_ui.dart";
 import "../data/api_client.dart";
 import "../state/app_state.dart";
 import "../l10n/s.dart";
+import "tapitask_brand.dart";
 
 class LoginScreen extends StatefulWidget {
   final AppState state;
@@ -40,6 +41,13 @@ class _LoginScreenState extends State<LoginScreen> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: TapitaskBrand(markSize: 64, fontSize: 40),
+              ),
+            ),
+            const SizedBox(height: 12),
             TextFormField(
               controller: _server,
               decoration: InputDecoration(

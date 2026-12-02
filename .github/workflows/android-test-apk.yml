@@ -6,7 +6,12 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/android-test-apk.yml'
-      - 'app/android/app/src/main/res/mipmap-*/ic_launcher.png'
+      - 'app/lib/**'
+      - 'app/test/**'
+      - 'app/assets/**'
+      - 'app/android/**'
+      - 'app/pubspec.yaml'
+      - 'app/pubspec.lock'
 
 permissions:
   contents: read
@@ -26,6 +31,9 @@ jobs:
         run: |
           flutter pub get
           dart run build_runner build --delete-conflicting-outputs
+      - name: Test Tapitask branding
+        working-directory: app
+        run: flutter test test/tapitask_brand_test.dart
       - name: Configure CI Gradle memory
         working-directory: app/android
         run: |

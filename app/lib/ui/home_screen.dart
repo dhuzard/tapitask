@@ -10,6 +10,7 @@ import "list_dialogs.dart";
 import "list_screen.dart";
 import "search_screen.dart";
 import "share_screen.dart";
+import "tapitask_brand.dart";
 import "../l10n/s.dart";
 
 class HomeScreen extends StatefulWidget {
@@ -345,9 +346,7 @@ class _HomeScreenState extends State<HomeScreen> {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: Text("Tapitask",
-              style: TextStyle(
-                  color: scheme.onSurface, fontWeight: FontWeight.w600)),
+          title: const TapitaskBrand(),
           actions: [
             IconButton(
               icon: const Icon(Icons.checklist),
