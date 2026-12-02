@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2
@@ -26,6 +26,12 @@ jobs:
         run: |
           flutter pub get
           dart run build_runner build --delete-conflicting-outputs
+      - name: Configure CI Gradle memory
+        working-directory: app/android
+        run: |
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx5G -XX:MaxMetaspaceSize=1G -XX:+HeapDumpOnOutOfMemoryError/' gradle.properties
+          printf '\norg.gradle.workers.max=2\n' >> gradle.properties
+          free -h
       - name: Build test APK
         working-directory: app
         env:
@@ -38,11 +44,11 @@ jobs:
             umask 077
             printf '%s' "$TAPITASK_KEYSTORE_B64" | base64 -d > android/app/tapitask-release.jks
             printf '%s\n' "$TAPITASK_KEY_PROPERTIES" > android/app/key.properties
-            flutter build apk --release
+            flutter build apk --release --target-platform android-arm64
             cp build/app/outputs/flutter-apk/app-release.apk test-apk/tapitask-test-release.apk
           else
             echo '::warning::Release signing secrets are unavailable. This debug APK cannot upgrade a differently signed installation.'
-            flutter build apk --debug
+            flutter build apk --debug --target-platform android-arm64
             cp build/app/outputs/flutter-apk/app-debug.apk test-apk/tapitask-test-debug.apk
           fi
       - name: Upload test APK
